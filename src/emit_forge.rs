@@ -3892,8 +3892,9 @@ fn glue_cold(o: &str) -> bool {
     o.lines().all(|l| {
         let h = l.split("//").next().unwrap_or(l).trim_end();
         let def = !l.starts_with([' ', '\t', '#']) && h.ends_with('{') && h.contains('(') && !h.contains('=');
-        // (a registration run before main, a constructor / destructor: run-once too)
-        !def || h.contains(" si_") || h.contains(" main(") || h.contains("constructor") || h.contains("destructor")
+        // (a registration run before main, a constructor / destructor: run-once too; a function marked cold, a generic body
+        // of a receiver-contract function: as good as)
+        !def || h.contains(" si_") || h.contains(" main(") || h.contains("constructor") || h.contains("destructor") || h.contains("__attribute__((cold")
     })
 }
 

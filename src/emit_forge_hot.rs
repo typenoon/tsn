@@ -345,8 +345,9 @@ fn extern_decl(t0: &str, what: What) -> String {
 /// The functions `glue` keeps that are not run-once: not a module's static initializer (si_), not main
 fn movable(t0: &str) -> bool {
     let h = t0[..t0.find('{').unwrap_or(t0.len())].trim_end();
-    // (and the registrations run before main: constructors, destructors)
-    !(h.contains(" si_") || h.contains(" main(") || h.starts_with("si_") || h.starts_with("main(") || h.contains("constructor") || h.contains("destructor"))
+    // (and the registrations run before main: constructors, destructors; and the functions marked cold, the generic bodies
+    // of the receiver-contract functions: -O0 in the glue)
+    !(h.contains(" si_") || h.contains(" main(") || h.starts_with("si_") || h.starts_with("main(") || h.contains("constructor") || h.contains("destructor") || h.contains("__attribute__((cold"))
 }
 
 /// Split the glue `c` (`glue`'s text): (the glue without its functions, the units). None: nothing to move.
@@ -434,7 +435,8 @@ pub fn split(c: &str, ncpu: usize) -> Option<(String, Vec<String>)> {
     let named = |e: &Ent| -> bool { e.name.as_deref().is_some_and(|n| refs.contains(n) || (e.what == What::Data && hexid(n).is_some_and(|h| refhex.contains(&h)))) };
     // the units: by size, each to the smallest so far (about 256 KB of functions each, at most a unit per core)
     let total: usize = hot.iter().map(|&i| ents[i].text.len()).sum();
-    let k = total.div_ceil(256 << 10).clamp(1, ncpu.max(1));
+    let per = std::env::var("TSN_FORGE_HOTSIZE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(256 << 10);
+    let k = total.div_ceil(per).clamp(1, ncpu.max(1));
     let mut order = hot.clone();
     order.sort_by_key(|&i| (std::cmp::Reverse(ents[i].text.len()), ents[i].name.clone()));
     let mut sizes = vec![0usize; k];

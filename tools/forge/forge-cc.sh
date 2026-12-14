@@ -30,24 +30,29 @@ LTO=(); [ "${TSN_FORGE_LTO:-1}" = 0 ] || { [ "$OS" = Darwin ] && LTO=(-flto=thin
 # Its runtime headers come precompiled (most of its compile time, 0.29 -> 0.13 s for marked): the glue's lines up to its last
 # runtime #include, built once per those lines, the archive (the runtime's text and compiler), and the flags, in the cache;
 # the glue's own #includes are then no-ops (include guards). TSN_FORGE_PCH=0: none.
+if [ "$OS" = Darwin ]; then X=pch; else X=gch; fi
+# mkpch <opt> <head text> [flags]: the directory of the head's PCH at that level (built once; none: no file in it)
+mkpch() {
+  local opt=$1 hd=$2 pd; shift 2
+  pd=${TSN_FORGE_RTCACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tsn/forge-rt}/pch-$( (echo "$hd"; basename "$A"; echo "$*"; $CC --version | head -1; [ "$opt" = -O0 ] || echo "$opt") | sha | cut -c1-16)
+  # (built from its final path: clang's .pch records the header's path, and checks it and the runtime headers' times —
+  # a header touched since fails the compile, which then goes again without the PCH and drops it)
+  if [ ! -f "$pd/glue.h.$X" ]; then
+    ( mkdir -p "$pd" &&
+      if [ ! -f "$pd/glue.h" ]; then echo "$hd" > "$pd/glue.h.$$" && { ln "$pd/glue.h.$$" "$pd/glue.h" 2> /dev/null || true; }; rm -f "$pd/glue.h.$$"; fi &&
+      if $CC $opt -ffp-contract=off -g1 -w ${1+"$@"} -DTSN2_MULTI -I "$RT" -x c-header -c -o "$pd/glue.h.$X.$$" "$pd/glue.h"; then
+        mv -f "$pd/glue.h.$X.$$" "$pd/glue.h.$X"
+      else
+        rm -f "$pd/glue.h.$X.$$"
+      fi ) || true
+  fi
+  echo "$pd"
+}
 OPT=-O2; PCH=()
 if grep -q '^// tsn-forge-glue: cold$' "$OUTC"; then
   OPT=-O0; LTO=()
   if [ "${TSN_FORGE_PCH:-1}" != 0 ] && grep -q '^#include "tsn2_node.h"$' "$OUTC"; then
-    if [ "$OS" = Darwin ]; then X=pch; else X=gch; fi
-    hd=$(awk '{ print } /^#include "tsn2_node.h"$/ { exit }' "$OUTC")
-    PD=${TSN_FORGE_RTCACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tsn/forge-rt}/pch-$( (echo "$hd"; basename "$A"; echo "$*"; $CC --version | head -1) | sha | cut -c1-16)
-    # (built from its final path: clang's .pch records the header's path, and checks it and the runtime headers' times —
-    # a header touched since fails the compile, which then goes again without the PCH and drops it)
-    if [ ! -f "$PD/glue.h.$X" ]; then
-      ( mkdir -p "$PD" &&
-        if [ ! -f "$PD/glue.h" ]; then echo "$hd" > "$PD/glue.h.$$" && { ln "$PD/glue.h.$$" "$PD/glue.h" 2> /dev/null || true; }; rm -f "$PD/glue.h.$$"; fi &&
-        if $CC $OPT -ffp-contract=off -g1 -w ${1+"$@"} -DTSN2_MULTI -DTSN2_MULTI_INLINE -I "$RT" -x c-header -c -o "$PD/glue.h.$X.$$" "$PD/glue.h"; then
-          mv -f "$PD/glue.h.$X.$$" "$PD/glue.h.$X"
-        else
-          rm -f "$PD/glue.h.$X.$$"
-        fi ) || true
-    fi
+    PD=$(mkpch -O0 "$(awk '{ print } /^#include "tsn2_node.h"$/ { exit }' "$OUTC")" -DTSN2_MULTI_INLINE ${1+"$@"})
     [ -f "$PD/glue.h.$X" ] && PCH=(-include "$PD/glue.h")
   fi
 fi
@@ -70,7 +75,7 @@ HOTO=(); HOTJ=
 if [ -d "$OBJ.hot" ]; then
   HC=${TSN_CACHE_DIR:-$HOME/.cache/tsn}/forge-hot; mkdir -p "$HC"
   HO=-O${TSN_FORGE_HOTOPT:-1}
-  hsalt=$( ($CC --version | head -1; echo "$HO $*"; basename "$A") | sha | cut -c1-20)
+  hsalt=$( ($CC --version | head -1; echo "$HO $* -DTSN2_MULTI"; basename "$A") | sha | cut -c1-20)
   htodo=()
   while read -r h f; do
     k=$hsalt${h:0:20}
@@ -78,7 +83,19 @@ if [ -d "$OBJ.hot" ]; then
     [ -f "$HC/$k.o" ] || htodo+=("$f=$HC/$k.o")
   done < <(if command -v sha1sum > /dev/null; then sha1sum "$OBJ.hot"/*.c; else shasum -a 1 "$OBJ.hot"/*.c; fi)
   if [ ${#htodo[@]} -gt 0 ]; then
-    printf '%s\n' "${htodo[@]}" | xargs -P "$NCPU" -I{} sh -c 'f=${1%%=*}; o=${1#*=}; shift; $CC '"$HO"' -ffp-contract=off -g1 -w "$@" -DTSN2_MULTI -DTSN2_MULTI_INLINE -I "'"$RT"'" -c -o "$o.$$" "$f" && mv "$o.$$" "$o"' _ {} ${1+"$@"} &
+    # (their head, the glue's lines to its runtime #include, precompiled at their level: 0.19 s of a unit's 1.3 s. Not
+    # TSN2_MULTI_INLINE: the runtime's functions called, not inlined — its hot helpers are `static inline` anyway — 18%
+    # less compile, oxipng's run the same)
+    HP=
+    if [ "${TSN_FORGE_PCH:-1}" != 0 ]; then
+      f1=${htodo[0]%%=*}
+      if grep -q '^#include "tsn2_node.h"$' "$f1"; then
+        HP=$(mkpch "$HO" "$(awk '{ print } /^#include "tsn2_node.h"$/ { exit }' "$f1")" ${1+"$@"})
+        [ -f "$HP/glue.h.$X" ] || HP=
+      fi
+    fi
+    printf '%s\n' "${htodo[@]}" | xargs -P "$NCPU" -I{} sh -c 'f=${1%%=*}; o=${1#*=}; shift; cc1() { $CC '"$HO"' -ffp-contract=off -g1 -w "$@" -DTSN2_MULTI -I "'"$RT"'" -c -o "$o.$$" "$f"; }
+      { [ -n "'"$HP"'" ] && cc1 -Winvalid-pch -Werror=invalid-pch "$@" -include "'"$HP"'/glue.h" 2> /dev/null; } || cc1 "$@" && mv "$o.$$" "$o"' _ {} ${1+"$@"} &
     HOTJ=$!
   fi
 fi
