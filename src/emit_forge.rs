@@ -106,6 +106,9 @@ pub struct Program {
     pub rx: Vec<(String, String)>,
     /// the glue's functions taken out of it (`glue`, emit_forge_hot.rs): C units compiled optimized apart
     pub hot: Vec<String>,
+    /// a large cold glue's definitions (its data, its run-once code: `glue`, emit_forge_hot.rs `split_cold`): units
+    /// compiled at -O0 in parallel
+    pub cold: Vec<String>,
     /// the glue definitions Forge code names
     pub refs: FxHashSet<String>,
     /// fxw_<id> words needed
@@ -4255,6 +4258,13 @@ pub fn glue(c: &str, p: &mut Program) -> String {
         o.push_str("// tsn-forge-glue: cold\n");
         p.hot = units;
     }
+    p.cold.clear();
+    if o.contains("\n// tsn-forge-glue: cold\n")
+        && let Some((g, units)) = hot::split_cold(&o, std::thread::available_parallelism().map_or(8, |n| n.get()))
+    {
+        o = g;
+        p.cold = units;
+    }
     o
 }
 
@@ -4375,6 +4385,7 @@ pub fn object(p: &mut Program) -> Result<Vec<u8>, String> {
         })
         .collect();
     let m = forge_ir::try_merge_modules(mods)?;
+    crate::prof::mark("forge: modules merged");
     // (no identical code folding: a function's entry address is its identity, e.g. Function.prototype.toString's source
     // lookup by code pointer, rt/tsn2_fnsrc.h)
     let opts = forge::CompileOptions { triple: triple(), opt_level: forge::OptLevel::O2, verify: true, fold_identical: false, ..Default::default() };

@@ -17,9 +17,14 @@ if [ "$OS" = Darwin ]; then
 else
   export CC=${TSN_FORGE_CC:-gcc}; NCPU=$(nproc); GC=-Wl,--gc-sections
 fi
+# (TSN_FORGE_JOBS: the parallel compiles; opencode on 8 cores / 16 threads: 4 95 -> 106 s, 8 the same as 16)
+JOBS=${TSN_FORGE_JOBS:-$NCPU}
 sha() { if command -v sha1sum > /dev/null; then sha1sum; else shasum -a 1; fi; }
 ONLY=0; if [ "$1" = --glue ]; then ONLY=1; shift; fi
 if [ $ONLY = 1 ]; then OUTC=$1; OBJ=$2; EXE=; shift 2; else OUTC=$1; OBJ=$2; EXE=$3; shift 3; fi
+# (the --glue run's compiles yield to Forge, mostly one thread then: opencode's optimizer pass 12 s alone, 30 s beside
+# them at the same priority)
+[ $ONLY = 0 ] || renice -n 10 -p $$ > /dev/null 2>&1 || true
 TSN=$(cd "$(dirname "$0")/../.." && pwd); RT=$TSN/rt
 defs=$(grep -E '^#define TSN2_[A-Z0-9_]+ 1$' "$OUTC" | awk '{ print "-D" $2 "=1" }' | LC_ALL=C sort -u | tr '\n' ' ')
 A=$("$TSN/tools/forge/build-rt.sh" $defs)
@@ -74,42 +79,44 @@ glue() {
 HOTO=(); HOTJ=
 if [ -d "$OBJ.hot" ]; then
   HC=${TSN_CACHE_DIR:-$HOME/.cache/tsn}/forge-hot; mkdir -p "$HC"
+  # (a large cold glue's units, cold<k>.c, src/emit_forge_hot.rs `split_cold`: its data and run-once code, -O0)
   HO=-O${TSN_FORGE_HOTOPT:-1}
   hsalt=$( ($CC --version | head -1; echo "$HO $* -DTSN2_MULTI"; basename "$A") | sha | cut -c1-20)
-  htodo=()
+  csalt=$( ($CC --version | head -1; echo "-O0 $* -DTSN2_MULTI"; basename "$A") | sha | cut -c1-20)
+  htodo=(); ctodo=()
   while read -r h f; do
-    k=$hsalt${h:0:20}
+    case ${f##*/} in
+      cold*) k=c$csalt${h:0:20}; [ -f "$HC/$k.o" ] || ctodo+=("$f=$HC/$k.o") ;;
+      *) k=$hsalt${h:0:20}; [ -f "$HC/$k.o" ] || htodo+=("$f=$HC/$k.o") ;;
+    esac
     HOTO+=("$HC/$k.o")
-    [ -f "$HC/$k.o" ] || htodo+=("$f=$HC/$k.o")
   done < <(if command -v sha1sum > /dev/null; then sha1sum "$OBJ.hot"/*.c; else shasum -a 1 "$OBJ.hot"/*.c; fi)
-  if [ ${#htodo[@]} -gt 0 ]; then
-    # (their head, the glue's lines to its runtime #include, precompiled at their level: 0.19 s of a unit's 1.3 s. Not
-    # TSN2_MULTI_INLINE: the runtime's functions called, not inlined — its hot helpers are `static inline` anyway — 18%
-    # less compile, oxipng's run the same)
-    HP=
-    if [ "${TSN_FORGE_PCH:-1}" != 0 ]; then
-      f1=${htodo[0]%%=*}
-      if grep -q '^#include "tsn2_node.h"$' "$f1"; then
-        HP=$(mkpch "$HO" "$(awk '{ print } /^#include "tsn2_node.h"$/ { exit }' "$f1")" ${1+"$@"})
-        [ -f "$HP/glue.h.$X" ] || HP=
-      fi
-    fi
-    printf '%s\n' "${htodo[@]}" | xargs -P "$NCPU" -I{} sh -c 'f=${1%%=*}; o=${1#*=}; shift; cc1() { $CC '"$HO"' -ffp-contract=off -g1 -w "$@" -DTSN2_MULTI -I "'"$RT"'" -c -o "$o.$$" "$f"; }
-      { [ -n "'"$HP"'" ] && cc1 -Winvalid-pch -Werror=invalid-pch "$@" -include "'"$HP"'/glue.h" 2> /dev/null; } || cc1 "$@" && mv "$o.$$" "$o"' _ {} ${1+"$@"} &
+  # (the cache keeps what a build used in the last week: opencode's units are 400 MB a build)
+  touch -c "${HOTO[@]}" 2> /dev/null || true
+  find "$HC" -name '*.o' -mtime +7 -delete 2> /dev/null || true
+  # (their head, the glue's lines to its runtime #include, precompiled at their level: 0.19 s of a hot unit's 1.3 s. Not
+  # TSN2_MULTI_INLINE: the runtime's functions called, not inlined — its hot helpers are `static inline` anyway — 18%
+  # less compile, oxipng's run the same)
+  hpch() {
+    [ "${TSN_FORGE_PCH:-1}" != 0 ] && grep -q '^#include "tsn2_node.h"$' "$2" || return 0
+    local d; d=$(mkpch "$1" "$(awk '{ print } /^#include "tsn2_node.h"$/ { exit }' "$2")" ${3+"${@:3}"})
+    [ -f "$d/glue.h.$X" ] && echo "$d"
+  }
+  HP=; CP=
+  [ ${#htodo[@]} = 0 ] || HP=$(hpch "$HO" "${htodo[0]%%=*}" ${1+"$@"})
+  [ ${#ctodo[@]} = 0 ] || CP=$(hpch -O0 "${ctodo[0]%%=*}" ${1+"$@"})
+  if [ ${#htodo[@]} -gt 0 ] || [ ${#ctodo[@]} -gt 0 ]; then
+    # (the largest first: the cold units, then the hot ones)
+    { for t in ${ctodo[@]+"${ctodo[@]}"}; do echo "-O0|$CP|$t"; done; for t in ${htodo[@]+"${htodo[@]}"}; do echo "$HO|$HP|$t"; done; } |
+      xargs -P "$JOBS" -I{} sh -c 'lv=${1%%|*}; r=${1#*|}; hp=${r%%|*}; t=${r#*|}; f=${t%%=*}; o=${t#*=}; shift
+        cc1() { $CC $lv -ffp-contract=off -g1 -w "$@" -DTSN2_MULTI -I "'"$RT"'" -c -o "$o.$$" "$f"; }
+        { [ -n "$hp" ] && cc1 -Winvalid-pch -Werror=invalid-pch "$@" -include "$hp/glue.h" 2> /dev/null; } || cc1 "$@" && mv "$o.$$" "$o"' _ {} ${1+"$@"} &
     HOTJ=$!
   fi
 fi
-if [ -f "$G" ] && [ "$(cat "$G.key" 2> /dev/null)" = "$KEY" ]; then
-  if [ $ONLY = 1 ]; then [ -z "$HOTJ" ] || wait $HOTJ; exit 0; fi
-  GLUE=
-else
-  rm -f "$G.key"
-  if [ $ONLY = 1 ]; then glue ${1+"$@"}; [ -z "$HOTJ" ] || wait $HOTJ; exit 0; fi
-  glue ${1+"$@"} &
-  GLUE=$!
-fi
-LIBS=$(bash "$TSN/tools/v2-libs.sh" "$OUTC")
-RXO=()
+# the regular expression matchers' units (src/compile.rs writes them before Forge works: the --glue run compiles them
+# while Forge makes its object; opencode's 4052 were 6.6 s after its glue)
+RXO=(); RXJ=
 if [ -d "$OBJ.rx" ]; then
   C=${TSN_CACHE_DIR:-$HOME/.cache/tsn}/forge-rx; mkdir -p "$C"
   # the key: the header the units include, the compiler and the flags (salt), then the unit (all hashed by one process: a
@@ -122,11 +129,23 @@ if [ -d "$OBJ.rx" ]; then
     [ -f "$C/$k.o" ] || todo+=("$f=$C/$k.o")
   done < <(if command -v sha1sum > /dev/null; then sha1sum "$OBJ.rx"/*.c; else shasum -a 1 "$OBJ.rx"/*.c; fi)
   if [ ${#todo[@]} -gt 0 ]; then
-    printf '%s\n' "${todo[@]}" | xargs -P "$NCPU" -I{} sh -c 'f=${1%%=*}; o=${1#*=}; shift; $CC -O2 -ffp-contract=off -w "$@" -I "'"$RT"'" -c -o "$o.$$" "$f" && mv "$o.$$" "$o"' _ {} ${1+"$@"}
+    printf '%s\n' "${todo[@]}" | xargs -P "$JOBS" -I{} sh -c 'f=${1%%=*}; o=${1#*=}; shift; $CC -O2 -ffp-contract=off -w "$@" -I "'"$RT"'" -c -o "$o.$$" "$f" && mv "$o.$$" "$o"' _ {} ${1+"$@"} &
+    RXJ=$!
   fi
 fi
+if [ -f "$G" ] && [ "$(cat "$G.key" 2> /dev/null)" = "$KEY" ]; then
+  if [ $ONLY = 1 ]; then [ -z "$HOTJ" ] || wait $HOTJ; [ -z "$RXJ" ] || wait $RXJ; exit 0; fi
+  GLUE=
+else
+  rm -f "$G.key"
+  if [ $ONLY = 1 ]; then glue ${1+"$@"}; [ -z "$HOTJ" ] || wait $HOTJ; [ -z "$RXJ" ] || wait $RXJ; exit 0; fi
+  glue ${1+"$@"} &
+  GLUE=$!
+fi
+LIBS=$(bash "$TSN/tools/v2-libs.sh" "$OUTC")
 [ -z "$GLUE" ] || wait $GLUE
 [ -z "$HOTJ" ] || wait $HOTJ
+[ -z "$RXJ" ] || wait $RXJ
 if [ ${#LTO[@]} != 0 ]; then
   if [ "$OS" = Darwin ]; then LTO=(-O2 -ffp-contract=off -g1 -w -flto=thin ${1+"$@"}); else LTO=(-O2 -ffp-contract=off -g1 -w -flto="$NCPU" ${1+"$@"}); fi
 fi

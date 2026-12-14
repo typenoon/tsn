@@ -549,17 +549,35 @@ fn dyn_global(t: &str) -> bool {
 #[cfg(feature = "forge")]
 fn forge_out(c: String) -> Result<String, String> {
     let mut p = emit_c::forge::program().lock().unwrap();
+    crate::prof::mark("forge: lowered");
     let glue = emit_c::forge::glue(&c, &mut p);
+    crate::prof::mark("forge: glue (and its units)");
     let path = std::env::var_os("TSN_FORGE_OBJ").ok_or("--backend=forge: TSN_FORGE_OBJ not set")?;
     // the glue's hot units (<obj>.hot/<k>.c, emit_forge_hot.rs): written first, compiled with the glue while Forge works
     let mut hotd = std::path::PathBuf::from(&path).into_os_string();
     hotd.push(".hot");
     let hotd = std::path::PathBuf::from(hotd);
     let _ = std::fs::remove_dir_all(&hotd);
-    if !p.hot.is_empty() {
+    if !p.hot.is_empty() || !p.cold.is_empty() {
         std::fs::create_dir_all(&hotd).map_err(|e| format!("cannot create {}: {e}", hotd.display()))?;
         for (k, text) in p.hot.iter().enumerate() {
             std::fs::write(hotd.join(format!("hot{k}.c")), text).map_err(|e| format!("cannot write a hot unit: {e}"))?;
+        }
+        // (the cold glue's units: cold<k>.c, -O0)
+        for (k, text) in p.cold.iter().enumerate() {
+            std::fs::write(hotd.join(format!("cold{k}.c")), text).map_err(|e| format!("cannot write a cold unit: {e}"))?;
+        }
+    }
+    // the regular expression matchers' units (<obj>.rx/<name>.c; tools/forge/forge-cc.sh compiles them, cached): written
+    // first too, compiled while Forge works
+    let mut rxd = std::path::PathBuf::from(&path).into_os_string();
+    rxd.push(".rx");
+    let rxd = std::path::PathBuf::from(rxd);
+    let _ = std::fs::remove_dir_all(&rxd);
+    if !p.rx.is_empty() {
+        std::fs::create_dir_all(&rxd).map_err(|e| format!("cannot create {}: {e}", rxd.display()))?;
+        for (name, text) in &p.rx {
+            std::fs::write(rxd.join(format!("{name}.c")), text).map_err(|e| format!("cannot write a matcher unit: {e}"))?;
         }
     }
     // TSN_FORGE_EARLY=<tools/forge/forge-cc.sh> (src/driver.rs): the glue (as TSN_OUT, the same text main.rs writes again)
@@ -571,7 +589,9 @@ fn forge_out(c: String) -> Result<String, String> {
         }
         _ => None,
     };
+    crate::prof::mark("forge: units written");
     let obj = emit_c::forge::object(&mut p);
+    crate::prof::mark("forge: object");
     if obj.is_err()
         && let Some(mut ch) = early
     {
@@ -580,17 +600,6 @@ fn forge_out(c: String) -> Result<String, String> {
     }
     let obj = obj?;
     std::fs::write(&path, obj).map_err(|e| format!("cannot write the forge object: {e}"))?;
-    // the regular expression matchers' units (<obj>.rx/<name>.c; tools/forge/forge-cc.sh compiles them, cached)
-    let mut rxd = std::path::PathBuf::from(&path).into_os_string();
-    rxd.push(".rx");
-    let rxd = std::path::PathBuf::from(rxd);
-    let _ = std::fs::remove_dir_all(&rxd);
-    if !p.rx.is_empty() {
-        std::fs::create_dir_all(&rxd).map_err(|e| format!("cannot create {}: {e}", rxd.display()))?;
-        for (name, text) in &p.rx {
-            std::fs::write(rxd.join(format!("{name}.c")), text).map_err(|e| format!("cannot write a matcher unit: {e}"))?;
-        }
-    }
     emit_c::forge::report(&p);
     // (a glue that did not compile here compiles again at the link, which says why)
     if let Some(mut ch) = early {

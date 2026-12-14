@@ -446,6 +446,32 @@ pub fn split(c: &str, ncpu: usize) -> Option<(String, Vec<String>)> {
         sizes[j] += ents[i].text.len();
         unit_of.insert(i, j);
     }
+    // what each unit names (its functions, the types all take, through the #defines): its #defines and declarations (a
+    // unit declaring what any names was 6 MB of declarations each for opencode's 16)
+    let mut urefs: Vec<FxHashSet<&str>> = vec![FxHashSet::default(); k];
+    let mut urefhex: Vec<FxHashSet<String>> = vec![FxHashSet::default(); k];
+    for (&i, &u) in &unit_of {
+        urefs[u].extend(idents(&ents[i].t0));
+        if let Some(h) = ents[i].name.as_deref().and_then(|n| hexid(n)) {
+            urefhex[u].insert(h);
+        }
+    }
+    for r in urefs.iter_mut() {
+        for &i in &types {
+            r.extend(idents(&ents[i].t0));
+        }
+        let mut work: Vec<&str> = r.iter().copied().collect();
+        while let Some(w) = work.pop() {
+            if let Some(body) = defs.get(w) {
+                for x in idents(body) {
+                    if r.insert(x) {
+                        work.push(x);
+                    }
+                }
+            }
+        }
+    }
+    let named_in = |e: &Ent, u: usize| -> bool { e.name.as_deref().is_some_and(|n| urefs[u].contains(n) || (e.what == What::Data && hexid(n).is_some_and(|h| urefhex[u].contains(&h)))) };
     let moved: FxHashSet<&str> = hot.iter().filter_map(|&i| ents[i].name.as_deref()).collect();
     let mut glue = String::with_capacity(c.len());
     glue.push_str(head);
@@ -454,13 +480,11 @@ pub fn split(c: &str, ncpu: usize) -> Option<(String, Vec<String>)> {
         match (e.kind, e.what) {
             (Kind::Pp | Kind::Ws, _) => {
                 glue.push_str(e.text);
-                if let Some(r) = e.text.strip_prefix("#define ")
-                    && !refs.contains(&r[..r.bytes().position(|c| !is_id(c)).unwrap_or(r.len())])
-                {
-                    continue;
-                }
-                for u in &mut units {
-                    u.push_str(e.text);
+                let d = e.text.strip_prefix("#define ").map(|r| &r[..r.bytes().position(|c| !is_id(c)).unwrap_or(r.len())]);
+                for (u, unit) in units.iter_mut().enumerate() {
+                    if d.is_none_or(|n| urefs[u].contains(n)) {
+                        unit.push_str(e.text);
+                    }
                 }
             }
             (Kind::Def, _) if unit_of.contains_key(&i) => {
@@ -469,7 +493,7 @@ pub fn split(c: &str, ncpu: usize) -> Option<(String, Vec<String>)> {
                 for (u, unit) in units.iter_mut().enumerate() {
                     if u == j {
                         unit.push_str(&hidden(e.text, true));
-                    } else if named(e) {
+                    } else if named_in(e, u) {
                         unit.push_str(&x);
                     }
                 }
@@ -493,12 +517,220 @@ pub fn split(c: &str, ncpu: usize) -> Option<(String, Vec<String>)> {
                 }
                 if named {
                     let x = if e.kind == Kind::Def || e.what == What::Data || is_static(e.text) { extern_decl(&e.t0, e.what) } else { format!("{}\n", e.text.trim()) };
-                    for u in &mut units {
-                        u.push_str(&x);
+                    for (u, unit) in units.iter_mut().enumerate() {
+                        if named_in(e, u) {
+                            unit.push_str(&x);
+                        }
                     }
                 }
             }
         }
     }
+    Some((glue, units))
+}
+
+/// Split a cold glue `c` (run-once code and the program's data: opencode's is 332 MB of C, 35 s of one -O0 gcc) into
+/// units compiled in parallel: (the glue, the units). The glue keeps what must stay one unit's (main, constructors and
+/// destructors, the registrations and layout checks); the other definitions go, in order, to units of about equal size
+/// (at most one a core). A unit takes the preprocessor lines (but the program's #defines it does not name), the types,
+/// its definitions, and at its place in the text a declaration of each function or data of another unit it names; a
+/// `static` another unit names becomes a hidden global. None: too small to be worth it (TSN_FORGE_COLDSIZE: bytes a
+/// unit, 16 MB; 0: never).
+pub fn split_cold(c: &str, ncpu: usize) -> Option<(String, Vec<String>)> {
+    use rayon::prelude::*;
+    const INC: &str = "#include \"tsn2_node.h\"\n";
+    let per = std::env::var("TSN_FORGE_COLDSIZE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16 << 20);
+    if per == 0 || c.len() < 2 * per || ncpu < 2 {
+        return None;
+    }
+    let at = c.rfind(INC)? + INC.len();
+    let head = &c[..at];
+    let stm = statements(c, at);
+    struct Ent<'a> {
+        kind: Kind,
+        text: &'a str,
+        t0: String,
+        name: Option<String>,
+        what: What,
+        /// it defines its name
+        def: bool,
+    }
+    let mut ents: Vec<Ent> = stm
+        .par_iter()
+        .map(|&(kind, a, b)| {
+            let text = &c[a..b];
+            if matches!(kind, Kind::Pp | Kind::Ws) {
+                return Ent { kind, text, t0: String::new(), name: None, what: What::Glue, def: false };
+            }
+            let t0 = uncomment(text);
+            let (name, what) = declares(&t0);
+            let kind = if kind == Kind::Def && what == What::Fn { Kind::Def } else { Kind::Decl };
+            let def = match what {
+                What::Fn => kind == Kind::Def,
+                What::Data => name.is_some() && !no_attrs(&t0).trim_start().starts_with("extern "),
+                _ => false,
+            };
+            Ent { kind, text, t0, name, what, def }
+        })
+        .collect();
+    // a name defined by several data statements (a tentative `static T x;`, then `static T x = …;`): by the one with an
+    // initializer, else the last
+    let mut def_at: FxHashMap<String, usize> = FxHashMap::default();
+    let mut undef: Vec<usize> = vec![];
+    for (i, e) in ents.iter().enumerate() {
+        if !e.def {
+            continue;
+        }
+        let n = e.name.clone().unwrap_or_default();
+        match def_at.get(&n) {
+            Some(&j) if ents[j].what == What::Data && ents[j].t0.contains('=') && !(e.what == What::Data && e.t0.contains('=')) => undef.push(i),
+            Some(&j) => {
+                undef.push(j);
+                def_at.insert(n, i);
+            }
+            None => {
+                def_at.insert(n, i);
+            }
+        }
+    }
+    for i in undef {
+        ents[i].def = false;
+    }
+    // the units: the movable definitions, in order, cut at about equal sizes (unit 0: the glue)
+    let movable_def = |e: &Ent| {
+        let h = &e.t0[..e.t0.find('{').unwrap_or(e.t0.len())];
+        e.def && (e.what == What::Data || !(h.contains(" main(") || h.trim_start().starts_with("main(") || h.contains("constructor") || h.contains("destructor")))
+    };
+    let total: usize = ents.iter().filter(|e| movable_def(e)).map(|e| e.text.len()).sum();
+    let k = total.div_ceil(per).clamp(1, ncpu.min(63));
+    if k < 2 {
+        return None;
+    }
+    const ALL: usize = usize::MAX;
+    const NAMED: usize = usize::MAX - 1;
+    let mut unit: Vec<usize> = vec![ALL; ents.len()];
+    let (mut acc, mut j) = (0usize, 1usize);
+    for (i, e) in ents.iter().enumerate() {
+        unit[i] = match (e.kind, e.what) {
+            (Kind::Pp | Kind::Ws, _) | (_, What::Type) => ALL,
+            _ if movable_def(e) => {
+                if acc >= total * j / k && j < k {
+                    j += 1;
+                }
+                acc += e.text.len();
+                j
+            }
+            _ if e.def || e.what == What::Glue || e.name.is_none() => 0,
+            // (a declaration: in the units naming it)
+            _ => NAMED,
+        };
+    }
+    let nu = k + 1;
+    let mut mine: Vec<Vec<usize>> = vec![vec![]; nu];
+    for (i, &u) in unit.iter().enumerate() {
+        if u < nu {
+            mine[u].push(i);
+        }
+    }
+    let defines: FxHashMap<&str, &str> = ents
+        .iter()
+        .filter(|e| e.kind == Kind::Pp)
+        .filter_map(|e| e.text.strip_prefix("#define "))
+        .map(|r| (&r[..r.bytes().position(|c| !is_id(c)).unwrap_or(r.len())], r))
+        .collect();
+    let hex16 = |w: &str| w.len() == 16 && w.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    // what each unit names: its statements' identifiers, through the #defines; a 16-hex word too (a function's data named
+    // by `##`: TSN2_LOC's P_<id>, TSN2_FNSRC's e_<id>)
+    let refs: Vec<FxHashSet<&str>> = mine
+        .par_iter()
+        .map(|is| {
+            let mut r: FxHashSet<&str> = FxHashSet::default();
+            let mut work: Vec<&str> = vec![];
+            for &i in is {
+                for w in ents[i].t0.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if !w.is_empty() && (!w.as_bytes()[0].is_ascii_digit() || hex16(w)) && r.insert(w) {
+                        work.push(w);
+                    }
+                }
+                while let Some(w) = work.pop() {
+                    if let Some(body) = defines.get(w) {
+                        for x in idents(body) {
+                            if r.insert(x) {
+                                work.push(x);
+                            }
+                        }
+                    }
+                }
+            }
+            r
+        })
+        .collect();
+    let names = |n: &str, u: usize| refs[u].contains(n) || (n.starts_with("P_") || n.starts_with("e_")) && refs[u].contains(&n[2..]);
+    // a static another unit names: a hidden global
+    let shared = |n: &str, own: usize| (0..nu).any(|u| u != own && names(n, u));
+    let is_progdef = |n: &str| idents(n).any(|w| w.len() >= 16 && w.as_bytes().windows(16).any(|x| x.iter().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))));
+    let mut units: Vec<String> = (0..nu)
+        .into_par_iter()
+        .map(|u| {
+            let mut o = String::with_capacity(if u == 0 { c.len() / 8 } else { total / k * 5 / 4 });
+            o.push_str(head);
+            let mut declared: FxHashSet<&str> = FxHashSet::default();
+            for (i, e) in ents.iter().enumerate() {
+                match unit[i] {
+                    ALL => {
+                        // (a #define of the program's, named with an id: in the units naming it; the others, e.g.
+                        // TSN2_UFN, in all)
+                        if e.kind == Kind::Pp
+                            && let Some(r) = e.text.strip_prefix("#define ")
+                        {
+                            let n = &r[..r.bytes().position(|c| !is_id(c)).unwrap_or(r.len())];
+                            if is_progdef(n) && !names(n, u) {
+                                continue;
+                            }
+                        }
+                        o.push_str(e.text);
+                    }
+                    v if v == u => {
+                        // its definition (or a statement of the glue's)
+                        match e.name.as_deref() {
+                            Some(n) if e.def && is_static(e.text) && shared(n, u) => o.push_str(&hidden(e.text, true)),
+                            _ => o.push_str(e.text),
+                        }
+                        // (a statement cut from its line — `static A a; static B b;` — ends it here: a preprocessor
+                        // line may follow)
+                        if !o.ends_with('\n') {
+                            o.push('\n');
+                        }
+                    }
+                    _ => {
+                        let Some(n) = e.name.as_deref() else { continue };
+                        if !names(n, u) || declared.contains(n) {
+                            continue;
+                        }
+                        match def_at.get(n).map(|&d| unit[d]) {
+                            // defined in another unit: declared extern
+                            Some(h) if h != u => {
+                                o.push_str(&extern_decl(&e.t0, e.what));
+                                declared.insert(n);
+                            }
+                            // a declaration of its own definition: as is, but a static made hidden
+                            Some(_) if is_static(e.text) && shared(n, u) => o.push_str(&extern_decl(&e.t0, e.what)),
+                            // (or defined outside the glue: the runtime, Forge's object)
+                            Some(_) => o.push_str(e.text),
+                            None => {
+                                o.push_str(e.text);
+                                declared.insert(n);
+                            }
+                        }
+                        if !o.ends_with('\n') {
+                            o.push('\n');
+                        }
+                    }
+                }
+            }
+            o
+        })
+        .collect();
+    let glue = units.remove(0);
     Some((glue, units))
 }
