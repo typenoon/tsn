@@ -517,6 +517,17 @@ fn forge_out(c: String) -> Result<String, String> {
     let mut p = emit_c::forge::program().lock().unwrap();
     let glue = emit_c::forge::glue(&c, &mut p);
     let path = std::env::var_os("TSN_FORGE_OBJ").ok_or("--backend=forge: TSN_FORGE_OBJ not set")?;
+    // the glue's hot units (<obj>.hot/<k>.c, emit_forge_hot.rs): written first, compiled with the glue while Forge works
+    let mut hotd = std::path::PathBuf::from(&path).into_os_string();
+    hotd.push(".hot");
+    let hotd = std::path::PathBuf::from(hotd);
+    let _ = std::fs::remove_dir_all(&hotd);
+    if !p.hot.is_empty() {
+        std::fs::create_dir_all(&hotd).map_err(|e| format!("cannot create {}: {e}", hotd.display()))?;
+        for (k, text) in p.hot.iter().enumerate() {
+            std::fs::write(hotd.join(format!("hot{k}.c")), text).map_err(|e| format!("cannot write a hot unit: {e}"))?;
+        }
+    }
     // TSN_FORGE_EARLY=<tools/forge/forge-cc.sh> (src/driver.rs): the glue (as TSN_OUT, the same text main.rs writes again)
     // compiled while Forge makes its object; the link then finds it compiled (forge-cc.sh --glue: keyed by its text)
     let early = match (std::env::var_os("TSN_FORGE_EARLY"), std::env::var_os("TSN_OUT")) {

@@ -1,7 +1,7 @@
 #!/bin/bash
 # tools/forge/forge-cc.sh <glue.c> <forge.o> <exe> [gcc flags...] — link a --backend=forge program: the glue unit (the
 # program's C without the functions Forge compiled, src/emit_forge.rs `glue`) compiled as one unit of a multi-unit program,
-# Forge's object, the regular expression matchers' units (<forge.o>.rx/*.c, compiled
+# Forge's object, the glue's hot units (<forge.o>.hot/*.c, below), the regular expression matchers' units (<forge.o>.rx/*.c, compiled
 # in parallel with the glue, each cached by content in $TSN_CACHE_DIR/forge-rx), the runtime archive of the program's
 # configuration (tools/forge/build-rt.sh) and the program's link set (tools/v2-libs.sh). The glue is compiled to GIMPLE
 # (-flto) and optimized at the link in parallel partitions (-flto=<cores>): its gcc time is the C functions Forge does
@@ -62,12 +62,32 @@ glue() {
   fi
   mv -f "$G.$$" "$G"; echo "$KEY" > "$G.key"
 }
+# the glue's hot units (<forge.o>.hot/*.c, src/emit_forge_hot.rs: its functions but the run-once ones, each unit with only
+# the declarations they name): optimized apart, in parallel with the glue (and Forge: the --glue run), each cached by
+# content (with the archive's name: the runtime headers they include). TSN_FORGE_HOTOPT: the level (1: oxipng's units 3.0 s
+# on 8 cores, -O2 5.0 s, for 1.5% of its run time).
+HOTO=(); HOTJ=
+if [ -d "$OBJ.hot" ]; then
+  HC=${TSN_CACHE_DIR:-$HOME/.cache/tsn}/forge-hot; mkdir -p "$HC"
+  HO=-O${TSN_FORGE_HOTOPT:-1}
+  hsalt=$( ($CC --version | head -1; echo "$HO $*"; basename "$A") | sha | cut -c1-20)
+  htodo=()
+  while read -r h f; do
+    k=$hsalt${h:0:20}
+    HOTO+=("$HC/$k.o")
+    [ -f "$HC/$k.o" ] || htodo+=("$f=$HC/$k.o")
+  done < <(if command -v sha1sum > /dev/null; then sha1sum "$OBJ.hot"/*.c; else shasum -a 1 "$OBJ.hot"/*.c; fi)
+  if [ ${#htodo[@]} -gt 0 ]; then
+    printf '%s\n' "${htodo[@]}" | xargs -P "$NCPU" -I{} sh -c 'f=${1%%=*}; o=${1#*=}; shift; $CC '"$HO"' -ffp-contract=off -g1 -w "$@" -DTSN2_MULTI -DTSN2_MULTI_INLINE -I "'"$RT"'" -c -o "$o.$$" "$f" && mv "$o.$$" "$o"' _ {} ${1+"$@"} &
+    HOTJ=$!
+  fi
+fi
 if [ -f "$G" ] && [ "$(cat "$G.key" 2> /dev/null)" = "$KEY" ]; then
-  [ $ONLY = 1 ] && exit 0
+  if [ $ONLY = 1 ]; then [ -z "$HOTJ" ] || wait $HOTJ; exit 0; fi
   GLUE=
 else
   rm -f "$G.key"
-  if [ $ONLY = 1 ]; then glue ${1+"$@"}; exit 0; fi
+  if [ $ONLY = 1 ]; then glue ${1+"$@"}; [ -z "$HOTJ" ] || wait $HOTJ; exit 0; fi
   glue ${1+"$@"} &
   GLUE=$!
 fi
@@ -89,7 +109,8 @@ if [ -d "$OBJ.rx" ]; then
   fi
 fi
 [ -z "$GLUE" ] || wait $GLUE
+[ -z "$HOTJ" ] || wait $HOTJ
 if [ ${#LTO[@]} != 0 ]; then
   if [ "$OS" = Darwin ]; then LTO=(-O2 -ffp-contract=off -g1 -w -flto=thin ${1+"$@"}); else LTO=(-O2 -ffp-contract=off -g1 -w -flto="$NCPU" ${1+"$@"}); fi
 fi
-exec $CC ${LTO[@]+"${LTO[@]}"} -o "$EXE" "$G" "$OBJ" ${RXO[@]+"${RXO[@]}"} "$A" $LIBS -lm $GC
+exec $CC ${LTO[@]+"${LTO[@]}"} -o "$EXE" "$G" "$OBJ" ${HOTO[@]+"${HOTO[@]}"} ${RXO[@]+"${RXO[@]}"} "$A" $LIBS -lm $GC

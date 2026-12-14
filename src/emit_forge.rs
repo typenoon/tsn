@@ -18,6 +18,8 @@ use forge_ir::builder::{FunctionBuilder, SsaState, Variable};
 use forge_ir::{BinaryOp, Block, DataKind, FloatCC, FuncId, Function, IntCC, Linkage, MemFlags, Module, Signature, StackSlot, Symbol, Type, UnaryOp, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Mutex, OnceLock};
+#[path = "emit_forge_hot.rs"]
+mod hot;
 
 const UNDEF: i64 = (0xFFF9u64 << 48 | 1) as i64;
 const NULL: i64 = (0xFFF9u64 << 48 | 2) as i64;
@@ -102,6 +104,8 @@ pub struct Program {
     pub cdone: FxHashSet<u64>,
     /// the regular expression matchers taken out of the glue (`glue`): (name, C unit), compiled apart (`rx_units`)
     pub rx: Vec<(String, String)>,
+    /// the glue's functions taken out of it (`glue`, emit_forge_hot.rs): C units compiled optimized apart
+    pub hot: Vec<String>,
     /// the glue definitions Forge code names
     pub refs: FxHashSet<String>,
     /// fxw_<id> words needed
@@ -3888,7 +3892,8 @@ fn glue_cold(o: &str) -> bool {
     o.lines().all(|l| {
         let h = l.split("//").next().unwrap_or(l).trim_end();
         let def = !l.starts_with([' ', '\t', '#']) && h.ends_with('{') && h.contains('(') && !h.contains('=');
-        !def || h.contains(" si_") || h.contains(" main(")
+        // (a registration run before main, a constructor / destructor: run-once too)
+        !def || h.contains(" si_") || h.contains(" main(") || h.contains("constructor") || h.contains("destructor")
     })
 }
 
@@ -4030,8 +4035,9 @@ fn precheck(f: &LFunc, _strs: &Strings) -> R<()> {
     // a function whose innermost loops emit_c copies into fast loops (emit_c_fast.rs: loop versioning, bounds and kind
     // checks hoisted) has no such copies in Forge: compiled anyway (the dev build; `tsn build --release` is C), slower in
     // those loops (fflate's dflt 3.7x, htmlparser2 1.5x before the default changed). TSN_FORGE_FASTLOOP=c: such a function
-    // stays C unless no loop may run it and no hint says hot (the old rule); =all: every one stays C.
-    let fl = std::env::var("TSN_FORGE_FASTLOOP").unwrap_or_default();
+    // stays C unless no loop may run it and no hint says hot (the old rule; the default with the hot units, `hot_on`:
+    // there the C is optimized apart, oxipng 17.8 -> 5.2 s); =all: every one stays C; =forge: none.
+    let fl = std::env::var("TSN_FORGE_FASTLOOP").unwrap_or_else(|_| if hot_on() { "c".into() } else { String::new() });
     let once_cold = f.once && super::super::heat::hinted(f.id) != Some(super::super::heat::Heat::Hot);
     if (fl == "c" && !once_cold) || fl == "all" {
         let fr = emit_gc::frame(f);
@@ -4231,7 +4237,24 @@ pub fn glue(c: &str, p: &mut Program) -> String {
         }
     }
     p.elems = elems.into_iter().map(|(k, (base, j))| (k.to_string(), (base.to_string(), j))).collect();
+    // the functions the glue still defines (C's fast loops, what Forge did not take): out, into units of their own
+    // (emit_forge_hot.rs); the glue is then run-once code
+    p.hot.clear();
+    if hot_on()
+        && !o.contains("\n// tsn-forge-glue: cold\n")
+        && let Some((g, units)) = hot::split(&o, std::thread::available_parallelism().map_or(8, |n| n.get()))
+        && glue_cold(&g)
+    {
+        o = g;
+        o.push_str("// tsn-forge-glue: cold\n");
+        p.hot = units;
+    }
     o
+}
+
+/// The glue's functions in units of their own (TSN_FORGE_HOT=0: in the glue, optimized with it)
+fn hot_on() -> bool {
+    std::env::var("TSN_FORGE_HOT").map_or(true, |v| v != "0")
 }
 
 /// A line of file-scope declarations (`static …;` at its start or after `; `, several on one line): the `static` of those
