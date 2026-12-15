@@ -1,0 +1,19 @@
+title: Orders | lang: en
+location: /orders ?page=2
+rows: [["1001","Blue Cafe","12.50","paid"],["1002","Noodle Bar","8.00","refunded"],["1003","Blue Cafe","23.75","paid"]]
+paid total: 36.25
+form: q=cafe&status=paid
+closest: orders | matches: true
+ids: 1001,1003,1004
+h1: <h1 class="title updated">Orders</h1>
+events: tbody:1001 body:TD | custom cancelled: true
+log: <li>clicked 1001</li>
+serialized length: 722
+context: true | globals: function,function,object,function,object
+document.title: Orders
+rows: 3
+from outside: 2001 2002 13.75
+in the window: function
+clicks: 2001,BODY
+window object: true
+errors: 0

@@ -50,6 +50,8 @@ mod define;
 mod names;
 #[path = "hir_gwrite.rs"]
 pub mod gwrite;
+#[path = "hir_vm.rs"]
+mod vm;
 #[path = "hir_declpath.rs"]
 pub mod declpath;
 #[path = "hir_identity.rs"]
@@ -417,6 +419,8 @@ pub struct Lower<'c> {
     types: Option<bool>,
     shared: shared::Shared,
     bound: FxHashSet<&'static str>,
+    /// this file is the generated module of node:vm's scripts (hir_vm.rs)
+    vm: bool,
 }
 
 /// The name of a file in identities (declaration ids, unit names): where it is under the lib directory for the compiler's
@@ -602,6 +606,7 @@ pub fn lower_module(c: &mut Checker, file: P<SourceFile>, g: &Globals) -> Res<Mo
         types: None,
         shared: Default::default(),
         bound: Default::default(),
+        vm: crate::vmscripts::is_script_file(file.file_name()),
     };
     // module variables are storage from the start (functions may read them before their declaration runs: TDZ is not modelled)
     let mut m = Module { path: file.file_name().to_string(), module_vars: collect_globals(file, &mut Globals { npm: g.npm.clone(), cyclic: g.cyclic.clone(), ..Default::default() }), ..Default::default() };
@@ -689,6 +694,14 @@ impl<'c> Lower<'c> {
             Kind::MetaProperty => Some(n),
             _ => None,
         };
+        // a name of a node:vm script's context reads the script's parameter (hir_vm.rs)
+        if n.kind() == Kind::Identifier
+            && !n.parent().is_some_and(|p| skip_name(p) == Some(n))
+            && let Some(f) = self.vm_free(n)
+        {
+            let (owner, did) = (self.decl(f), self.decl(f.parameters()[0]));
+            self.capture(owner, did, stack);
+        }
         if n.kind() == Kind::Identifier
             && !n.parent().is_some_and(|p| skip_name(p) == Some(n))
             && let Some(sym) = self.value_symbol(n)
@@ -1086,6 +1099,9 @@ impl<'c> Lower<'c> {
     }
 
     fn resolve(&mut self, n: P<Node>) -> Res<Option<DeclId>> {
+        if self.vm_free(n).is_some() {
+            return Ok(None); // a name of a node:vm script's context (hir_vm.rs)
+        }
         if let Some(id) = self.cjs_resolve(n)? {
             return Ok(Some(id));
         }
@@ -1231,6 +1247,8 @@ impl<'c> Lower<'c> {
                 "NaN" => EK::Num(f64::NAN),
                 "Infinity" => EK::Num(f64::INFINITY),
                 "arguments" if let Some(k) = self.arguments_ref(n)? => k,
+                // a name of a node:vm script's context (hir_vm.rs)
+                _ if let Some(f) = self.vm_free(n) => self.vm_read(n, f),
                 _ if let Some((o, k)) = self.ns_ref(n) => EK::Get(Box::new(o), k),
                 _ => match self.resolve(n)? {
                     Some(id) if self.module_funcs.contains(&id) => EK::FuncRef(id),

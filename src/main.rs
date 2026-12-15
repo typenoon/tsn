@@ -68,6 +68,7 @@ pub mod strip_scan;
 mod telemetry;
 pub mod types;
 pub mod units;
+pub mod vmscripts;
 pub(crate) mod wasm;
 
 struct Host {
@@ -356,7 +357,6 @@ fn main_inner() {
     } else {
         fs
     };
-    let load = |config| load_with(config, &fs);
     // With checkJs, TypeScript checks the files selected by the user's project. The
     // implementation JS added for code generation can be hidden behind declarations
     // or beyond maxNodeModuleJsDepth. Keep the original program for those diagnostics.
@@ -387,6 +387,36 @@ fn main_inner() {
             }
         }
     }
+    // node:vm code the program gives as string literals: compiled in a generated module (src/vmscripts.rs), which the
+    // program loads from an overlay of the file system
+    let vm_module = if lib.iter().any(|f| f.ends_with("/node/vm.ts")) {
+        let mut srcs = project_sources(program);
+        srcs.extend(v2_js.iter().map(|x| x.1));
+        vmscripts::generate(&tspath::get_directory_path(&config_path), &vmscripts::literals(&srcs))
+    } else {
+        None
+    };
+    let fs: Arc<dyn FS> = match vm_module {
+        Some((path, text)) => {
+            // the built-in modules that provide the globals its scripts name (a context without `Intl` reads the program's)
+            for f in nodelib::needed(&[vmscripts::parse(&path, &text)]) {
+                if !lib.contains(&f) {
+                    lib.push(f);
+                }
+            }
+            lib.push(path.clone());
+            original_deps.push(format!("!absent:{path}"));
+            let base: &'static dyn FS = &**Box::leak(Box::new(Arc::clone(&fs)));
+            let (p1, p2) = (path.clone(), path);
+            Arc::new(tsrs_vfs::wrapvfs::wrap(base, tsrs_vfs::wrapvfs::Replacements {
+                file_exists: Some(Box::new(move |p| p == p1 || base.file_exists(p))),
+                read_file: Some(Box::new(move |p| if p == p2 { Some(text.clone()) } else { base.read_file(p) })),
+                ..Default::default()
+            }))
+        }
+        None => Arc::clone(&fs),
+    };
+    let load = |config| load_with(config, &fs);
     if !lib.is_empty() {
         for f in lib {
             if !all_names.contains(&f) {
@@ -394,7 +424,7 @@ fn main_inner() {
             }
         }
         let mut config3 = config0.with_file_names(all_names.clone());
-        if v2_js.iter().any(|x| npm::is_js_name(&x.0)) {
+        if v2_js.iter().any(|x| npm::is_js_name(&x.0)) || vmscripts::file().is_some() {
             let mut opts = config3.compiler_options().map(|o| (*o).clone()).unwrap_or_default();
             opts.allow_js = Tristate::True;
             // Keep the implementation graph free of JSDoc-only diagnostics (e.g. CSS @import
@@ -435,7 +465,8 @@ fn main_inner() {
         // programs that fail type checking aren't compiled: only look at the user's own files (not lib/ nor declaration files).
         let mut rep = diag::Report::new();
         for &f in &project_files {
-            if nodelib::is_lib_file(f) {
+            // (the generated node:vm module, src/vmscripts.rs: what it cannot compile is refused where the script runs)
+            if nodelib::is_lib_file(f) || vmscripts::is_script_file(f.file_name()) {
                 continue;
             }
             // Check syntax for every compiled implementation. With checkJs, diagnose the

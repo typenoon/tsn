@@ -68,6 +68,12 @@ pub fn is_lib_file(f: P<SourceFile>) -> bool {
     f.file_name().starts_with(&lib_root())
 }
 
+/// The specifier of the registry of node:vm's compiled scripts (lib/node/internal/vm_scripts.ts), which the module
+/// src/vmscripts.rs generates imports; and that registry's module (a key of Lib::files). Here, not in vmscripts.rs, so
+/// this file builds without it (examples/snapshot).
+pub const VM_SCRIPTS_SPEC: &str = "tsn:vm-scripts";
+pub const VM_SCRIPTS_REGISTRY: &str = "internal/vm_scripts";
+
 /// Globals declared by @types/node that a built-in module implements: the global's name → (module, export).
 pub const GLOBALS: &[(&str, &str, &str)] = &[
     ("process", "process", "default"), ("URL", "url", "URL"), ("URLSearchParams", "url", "URLSearchParams"),
@@ -742,6 +748,11 @@ impl Lib {
 
     /// The implementation module of the built-in module `spec` names; Err(message) when there is none.
     pub fn module(&self, spec: &str) -> Option<Result<P<SourceFile>, String>> {
+        if spec == VM_SCRIPTS_SPEC {
+            // the registry of node:vm's compiled scripts, imported by the module src/vmscripts.rs generates
+            let m = VM_SCRIPTS_REGISTRY;
+            return Some(self.files.get(m).copied().ok_or_else(|| format!("v2: the built-in module {m} is missing")));
+        }
         let b = builtin_name(spec)?;
         Some(self.files.get(b).copied().ok_or_else(|| format!("v2: built-in module \"{spec}\" not supported yet")))
     }

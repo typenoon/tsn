@@ -367,6 +367,17 @@ impl Lower<'_> {
     /// A function expression / arrow. A named function expression that refers to itself binds its name to the closure
     /// (the funcEnv binding of InstantiateOrdinaryFunctionExpression): a cell holding the function object.
     pub(super) fn func_expr(&mut self, n: P<Node>) -> Res<EK> {
+        if self.is_vm_script(n) {
+            // a node:vm script: what the lowering refuses in it is refused when it runs (hir_vm.rs)
+            let (in_func, chain_del) = (self.in_func, self.chain_del);
+            return Ok(EK::Func(Box::new(match self.func(n, None) {
+                Ok(f) => f,
+                Err(why) => {
+                    (self.in_func, self.chain_del) = (in_func, chain_del);
+                    self.vm_refused(n, &why)
+                }
+            })));
+        }
         let f = self.func(n, None)?;
         let id = f.id;
         if n.kind() != Kind::FunctionExpression || n.name().is_none() || !self.captured.contains(&id) {

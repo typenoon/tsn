@@ -13,6 +13,9 @@ impl<'c> Lower<'c> {
         if e.kind() != Kind::Identifier || matches!(e.text(), "undefined" | "NaN" | "Infinity" | "globalThis") {
             return Ok(None);
         }
+        if let Some(f) = self.vm_free(e) {
+            return Ok(Some(HExpr { k: self.vm_typeof(e, f), ty: HTy::Other })); // a name of a node:vm script's context
+        }
         if self.is_cjs_require(e) || self.is_cjs_wrapper_name(e) {
             return Ok(None); // the CommonJS wrapper's function, its `module` / `exports` / `__filename` / `__dirname`
         }

@@ -25,6 +25,7 @@ cases=(
   v2_node_stream_util_predicates
   v2_node_url_domain
   v2_node_util_parse_env
+  v2_node_vm_literal
 )
 if (( $# )); then cases=("$@"); fi
 for name in "${cases[@]}"; do

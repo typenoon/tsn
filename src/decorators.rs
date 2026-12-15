@@ -23,13 +23,8 @@ pub fn needed(program: &Program) -> bool {
 
 // TypeScript's paths mappings and relative imports should still reach the
 // checked local module after the syntax transform. Keep the emitted names
-// per importer instead of reinterpreting a bare alias as an npm package.
-type LocalImports = FxHashMap<String, FxHashMap<String, String>>;
-static IMPORTS: std::sync::OnceLock<LocalImports> = std::sync::OnceLock::new();
-
-pub fn local_import(from: &str, spec: &str) -> Option<&'static str> {
-    IMPORTS.get()?.get(from)?.get(spec).map(String::as_str)
-}
+// per importer instead of reinterpreting a bare alias as an npm package
+// (npm::set_local_imports).
 
 pub struct Output {
     pub fs: Arc<dyn FS>,
@@ -142,7 +137,7 @@ pub fn lower(
         hidden.insert(f.file_name().to_owned());
         if seen.insert(path.clone()) { names.push(path.clone()); }
     }
-    let mut imports = LocalImports::default();
+    let mut imports = npm::LocalImports::default();
     {
         let mut checker = program.get_type_checker(&ctx);
         for &f in &inputs {
@@ -160,7 +155,7 @@ pub fn lower(
             }
         }
     }
-    assert!(IMPORTS.set(imports).is_ok());
+    npm::set_local_imports(imports);
     let js = resolve::install_js(js);
     let fs = Arc::new(wrapvfs::wrap(base, wrapvfs::Replacements {
         file_exists: Some(Box::new(move |p| js.contains_key(p) || (!hidden.contains(p) && base.file_exists(p)))),

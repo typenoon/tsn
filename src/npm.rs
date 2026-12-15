@@ -34,6 +34,20 @@ pub fn is_js(f: P<SourceFile>) -> bool {
 
 /// Does Node's resolution (rather than the checker's) decide what `spec`, imported from file `from`, loads?
 /// (JSON and raw text modules too: the checker's view of `.json`/`.txt`/`.md` is a type, v2 reads the file directly.)
+/// The modules a program's decorator lowering emitted (src/decorators.rs), by importer and specifier: an import of one
+/// reaches it rather than being resolved as an npm package. Set once per compiler invocation, before resolution; empty
+/// when nothing was lowered. Here, not in decorators.rs, so this file builds without it (examples/snapshot).
+pub type LocalImports = FxHashMap<String, FxHashMap<String, String>>;
+static LOCAL_IMPORTS: std::sync::OnceLock<LocalImports> = std::sync::OnceLock::new();
+
+pub fn set_local_imports(imports: LocalImports) {
+    assert!(LOCAL_IMPORTS.set(imports).is_ok());
+}
+
+pub fn local_import(from: &str, spec: &str) -> Option<&'static str> {
+    LOCAL_IMPORTS.get()?.get(from)?.get(spec).map(String::as_str)
+}
+
 pub fn handles(from: &str, spec: &str) -> bool {
     super::nodelib::builtin_name(spec).is_none()
         && (is_js_name(from) || !resolve::is_path_spec(spec) || spec.ends_with(".json") || is_text_name(spec) || (is_js_name(spec) && dir_of(from).join(spec).is_file()))
@@ -569,7 +583,7 @@ pub fn discover(program: &Program, sources: &[P<SourceFile>]) -> Vec<(String, P<
         let probe = ts_subpaths(program, f);
         for (spec, kind) in specifiers(f) {
             let text = spec.text();
-            if crate::decorators::local_import(f.file_name(), text).is_some() {
+            if local_import(f.file_name(), text).is_some() {
                 continue; // already loaded as a generated project root
             }
             let resolved = if handles(f.file_name(), text) {
@@ -741,7 +755,7 @@ impl Modules {
                 if !is_hash && checker_has_ts() {
                     continue;
                 }
-                let resolved = match crate::decorators::local_import(f.file_name(), text) {
+                let resolved = match local_import(f.file_name(), text) {
                     Some(target) => Ok(target.into()),
                     None => r.resolve(dir_of(f.file_name()), text, lookup),
                 };

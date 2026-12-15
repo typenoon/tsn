@@ -8,7 +8,7 @@
 // Beyond that: ./intl_numx.ts (NumberFormat's currency / unit styles and notations, NumberFormat and PluralRules in other
 // locales), ./intl_rel.ts (ListFormat, RelativeTimeFormat), ./intl_segmenter.ts, ./datefmt_en_gb.ts, ./datefmt_iso.ts:
 // each loaded only when the program text names what it adds (src/nodelib.rs ON_DEMAND_BY), so pi does not carry them.
-import { defineGlobal } from "./globals.ts";
+import { defineEcmaGlobal } from "./globals.ts";
 import { DateFormat, makeDateFormat, checkDateLocale, formatDate, timeOf, resolvedDateOptions } from "./datefmt.ts";
 
 declare function __tsn2_unsupported(what: string): never;
@@ -567,7 +567,7 @@ for (const [k, v] of [["NumberFormat", NumberFormat], ["Collator", Collator], ["
   Object.defineProperty(v, "supportedLocalesOf", { value: supportedLocalesOf(k), writable: true, enumerable: false, configurable: true });
 }
 Object.defineProperty(Intl, Symbol.toStringTag, { value: "Intl", writable: false, enumerable: false, configurable: true });
-defineGlobal("Intl", Intl);
+defineEcmaGlobal("Intl", Intl);
 
 // ---- the locale-sensitive methods with arguments: through the same data ----
 const numberToLocale = Number.prototype.toLocaleString;   // the built-in en-US default (rt/tsn2_lib2.h)

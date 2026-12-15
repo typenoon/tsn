@@ -150,6 +150,9 @@ impl Lower<'_> {
     /// functions: weak-map's module function, showdown's helpers) whether a function around n has that directive or n is in
     /// a class.
     fn strict_at(&self, n: P<Node>) -> bool {
+        if let Some(s) = self.vm_strict(n) {
+            return s; // a node:vm script: sloppy unless it says otherwise (hir_vm.rs)
+        }
         if let Some(s) = self.strict_file() {
             return s;
         }
@@ -174,8 +177,9 @@ impl Lower<'_> {
         false
     }
 
-    fn global_place(&self, name: &str) -> Place {
-        Place::Prop(Box::new(HExpr { k: EK::Global("globalThis".into()), ty: HTy::Other }), Key::Name(name.into()))
+    /// The property free name `name` at n stores to (of a node:vm script's context in a script: hir_vm.rs).
+    fn global_place(&self, n: P<Node>, name: &str) -> Place {
+        Place::Prop(Box::new(self.global_obj(n)), Key::Name(name.into()))
     }
 
     /// The place of a free name in a destructuring assignment of sloppy code. None: not decided here (a compound
@@ -188,7 +192,7 @@ impl Lower<'_> {
             _ => false,
         };
         let ok = !reads && !self.strict_at(n);
-        (ok && !matches!(n.text(), "undefined" | "NaN" | "Infinity" | "arguments" | "eval")).then(|| self.global_place(n.text()))
+        (ok && !matches!(n.text(), "undefined" | "NaN" | "Infinity" | "arguments" | "eval")).then(|| self.global_place(n, n.text()))
     }
 
     /// `x op= v` / `x++` of a free name (bezier-js writes one on a path that never runs): the read comes first and throws
@@ -202,7 +206,7 @@ impl Lower<'_> {
         if n.kind() != Kind::Identifier || !self.is_free_name(n)? {
             return Ok(None);
         }
-        Ok(Some((self.expr(n)?, self.global_place(n.text()))))
+        Ok(Some((self.expr(n)?, self.global_place(n, n.text()))))
     }
 
     /// `x = v` of a free name.
@@ -215,13 +219,13 @@ impl Lower<'_> {
         let name = left.text().to_string();
         let v = self.expr_named(right, &name)?;
         if !strict {
-            return Ok(Some(EK::Assign(self.global_place(&name), None, Box::new(v))));
+            return Ok(Some(EK::Assign(self.global_place(left, &name), None, Box::new(v))));
         }
         let t = self.tmp(left, "global store");
-        let has = EK::Bin(BinOp::In, Box::new(e(EK::Str(name.clone()))), Box::new(e(EK::Global("globalThis".into()))));
+        let has = EK::Bin(BinOp::In, Box::new(e(EK::Str(name.clone()))), Box::new(self.global_obj(left)));
         let err = e(EK::New(Box::new(e(EK::Global("ReferenceError".into()))), vec![e(EK::Str(format!("{name} is not defined")))], "ReferenceError".into()));
         let off = self.loc(left);
-        let store = EK::Assign(self.global_place(&name), None, Box::new(e(EK::Read(t))));
+        let store = EK::Assign(self.global_place(left, &name), None, Box::new(e(EK::Read(t))));
         Ok(Some(EK::Block(vec![HStmt::Let(t, Some(v)), HStmt::If(e(has), vec![], vec![HStmt::Throw(err, off)])], Box::new(e(store)))))
     }
 }

@@ -196,7 +196,8 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
     // first, like Node's bootstrap: the modules implementing a global the program uses (`process`), then the built-in
     // modules CommonJS files require(); one module order from these roots and the entry, so each module still runs after
     // its dependencies, the global providers it reads included (module_order_roots)
-    let extra: Vec<P<SourceFile>> = files.iter().copied().filter(|f| !f.is_declaration_file() && !nodelib::is_lib_file(*f)).collect();
+    // (the generated node:vm module's free names are its contexts', not the program's globals: src/vmscripts.rs)
+    let extra: Vec<P<SourceFile>> = files.iter().copied().filter(|f| !f.is_declaration_file() && !nodelib::is_lib_file(*f) && !crate::vmscripts::is_script_file(f.file_name())).collect();
     lib.replaced = std::sync::Arc::new(hir::gwrite::replaced(&extra));
     let mut roots = nodelib::global_roots(c, &lib, &program, &extra)?;
     let js: Vec<P<SourceFile>> = files.iter().copied().filter(|f| npm.is_cjs(*f)).collect();
@@ -212,6 +213,10 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
         {
             roots.push(f);
         }
+    }
+    // node:vm's compiled scripts are registered before the program runs
+    if let Some(&f) = files.iter().find(|f| crate::vmscripts::is_script_file(f.file_name())) {
+        roots.push(f);
     }
     roots.push(entry);
     let order = module_order_roots(c, &roots, &lib, &npm, &mut cyclic)?;
