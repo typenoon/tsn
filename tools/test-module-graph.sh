@@ -44,6 +44,7 @@ compare_graph() {
     mv "$work/request.json" "$dir/"
     grep -E '^tsn: verified module components \(modules=[1-9][0-9]*\)$' "$dir/build.log"
     grep -E '^tsn: verified module evaluation order \(plans=[1-9][0-9]*\)$' "$dir/build.log"
+    grep -E '^tsn: verified module evaluation events \(plans=[1-9][0-9]*\)$' "$dir/build.log"
     grep -E '^tsn: verified early module reads \(exposed=[0-9]+\)$' "$dir/build.log"
     count=$(wc -l < "$dir/rust.ndjson")
     grep -F ", edges=$((count)))" "$dir/build.log"
@@ -260,10 +261,14 @@ plans = data["plans"]
 assert plans and not plans[0]["skipStartup"]
 assert all(set(p) == {"roots", "skipStartup"} for p in plans)
 rank = next(i for i, row in enumerate(rows) if row.startswith(b"TSN-SCC/1"))
-answers = rows[rank + 1:-1]
-assert len(answers) == len(plans)
+answers = rows[rank + 1:-1:2]
+events = rows[rank + 2:-1:2]
+assert len(answers) == len(events) == len(plans)
 assert all(row.split()[0] == b"TSN-ORDER/1" for row in answers)
 orders = [list(map(int, row.split()[1:])) for row in answers]
+for order, row in zip(orders, events):
+    head, *tokens = row.split(b" ")
+    assert head == b"TSN-EVENTS/1" and len(tokens) == 2 * len(order)
 prefix = b"TSN-EXPOSED/1 "
 assert rows[-1].startswith(prefix)
 bits = rows[-1][len(prefix):]
@@ -290,6 +295,22 @@ elif mode in ("merge", "reverse"):
     rows[rank] = ("TSN-SCC/1 " + " ".join(map(str, bad))).encode()
 elif mode == "missing-order":
     del rows[rank + 1:]
+elif mode == "missing-events":
+    del rows[rank + 2]
+elif mode in ("swap-enters", "early-commit", "swap-commits"):
+    # early/lazy.ts with the leaf variant. Postorder is b,c,a. The cycle
+    # b <-> a stays pending across c even though b's own body has returned.
+    assert len(plans) == 2 and plans[1]["skipStartup"]
+    b, c, a = orders[1]
+    assert plans[1]["roots"] == [a] and b in data["deps"][a] and a in data["deps"][b]
+    assert events[1] == b"TSN-EVENTS/1 +0:2 +0:0 +1:1 -2:1 -3:0 -3:2"
+    if mode == "swap-enters":
+        bad = events[1].replace(b"+0:2 +0:0", b"+0:0 +0:2")
+    elif mode == "early-commit":
+        bad = b"TSN-EVENTS/1 +0:2 +0:0 -1:0 +1:1 -2:1 -3:2"
+    else:
+        bad = events[1].replace(b"-3:0 -3:2", b"-3:2 -3:0")
+    rows[rank + 4] = bad
 elif mode == "missing-exposure":
     rows.pop()
 elif mode == "extra-bit":
@@ -309,7 +330,7 @@ elif mode in ("startup", "lazy"):
     a, b = order.index(left), order.index(right)
     assert a < b
     order[a], order[b] = order[b], order[a]
-    rows[rank + 1 + i] = ("TSN-ORDER/1 " + " ".join(map(str, order))).encode()
+    rows[rank + 1 + 2 * i] = ("TSN-ORDER/1 " + " ".join(map(str, order))).encode()
 elif mode == "require":
     assert any(not p["skipStartup"] and p["roots"][0] in orders[0] and p["roots"][0] in order
                for p, order in zip(plans[1:], orders[1:]))
@@ -329,7 +350,7 @@ for row in rows:
 sys.exit(9 if mode == "nonzero" else 0)
 PY
 chmod +x "$work/fault"
-for mode in destination truncated missing-ranks missing-order missing-exposure extra-bit add-bit merge reverse extra empty nonzero missing; do
+for mode in destination truncated missing-ranks missing-order missing-events missing-exposure extra-bit add-bit merge reverse extra empty nonzero missing; do
     echo "$mode" > "$work/mode"
     helper="$work/fault"
     if [[ "$mode" == missing ]]; then helper="$work/missing"; fi
@@ -344,6 +365,7 @@ for mode in destination truncated missing-ranks missing-order missing-exposure e
         destination) grep -E 'edge [0-9]+ .*main.ts":[0-9]+\.\.[0-9]+ \(import, Rust checker\), field destination' "$work/log" ;;
         missing-ranks|merge|reverse) grep 'invalid module component certificate' "$work/log" ;;
         missing-order) grep 'missing evaluation plan 1' "$work/log" ;;
+        missing-events) grep 'evaluation events for plan 1' "$work/log" ;;
         missing-exposure|extra-bit) grep 'invalid module exposure certificate' "$work/log" ;;
         add-bit) grep 'module exposure mismatch at vertex' "$work/log" ;;
         truncated) grep 'trailer' "$work/log" ;;
@@ -412,6 +434,7 @@ TSN_MODULE_GRAPH_CHECK="$work/graph" "$stage0" build --no-cache "$orders" -o "$w
 "$work/orders" > "$work/orders.out"
 diff -u "$work/node.out" "$work/orders.out"
 grep 'PASS evaluation order 66067 graphs' "$work/orders.out"
+grep -Fx 'PASS evaluation events 66067 graphs' "$work/orders.out"
 
 # Compare actual side effects with both Node and a model independent of
 # the compiler's root and edge selection. The repeated load runs only once.
@@ -424,6 +447,7 @@ TSN_MODULE_GRAPH_CHECK="$work/record" "$stage0" build --no-cache "$work/trace/ma
     exit 1
 }
 grep -Fx 'tsn: verified module evaluation order (plans=3)' "$work/trace.log"
+grep -Fx 'tsn: verified module evaluation events (plans=3)' "$work/trace.log"
 "$node" "$oracle" "$work/request.json"
 "$work/trace-app" > "$work/actual"
 diff -u "$work/trace/expected" "$work/actual"
@@ -462,6 +486,19 @@ for kind in var effect leaf; do
         done
         echo "PASS early read $entry $kind"
     done
+done
+
+# Preserve the ranks, postorder and exposure bits. Corrupt only the second
+# plan's event sequence, keeping one entry and one commit for each member.
+for mode in swap-enters early-commit swap-commits; do
+    echo "$mode" > "$work/mode"
+    if TSN_MODULE_GRAPH_CHECK="$work/fault" TSN_OUT="$work/rejected.c" "$stage0" build "$work/early/lazy.ts" >"$work/log" 2>&1; then
+        echo "accepted $mode in the lazy cycle" >&2
+        exit 1
+    fi
+    test ! -e "$work/rejected.c"
+    grep 'evaluation events for plan 2' "$work/log"
+    echo "PASS rejected $mode in the lazy cycle"
 done
 
 # A valid order and valid ranks must not excuse a missing early-read guard.

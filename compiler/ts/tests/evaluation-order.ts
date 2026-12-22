@@ -1,6 +1,6 @@
 // The small-graph oracle follows the recursive rule directly. Visit each
 // module once and append it after its dependencies, in declaration order.
-import { EarlyReads, EvaluationOrder } from "../components.ts";
+import { componentRanks, EarlyReads, EvaluationOrder } from "../components.ts";
 
 function visit(deps: number[][], u: number, seen: boolean[], out: number[]): void {
   if (seen[u]) return;
@@ -9,7 +9,29 @@ function visit(deps: number[][], u: number, seen: boolean[], out: number[]): voi
   out.push(u);
 }
 
-function compare(planner: EvaluationOrder, deps: number[][], roots: number[],
+// Record entry before descending. On return, commit each entered module
+// whose last reachable body just ran, most recent entry first. Searching
+// the remaining bodies directly keeps this oracle independent of SCC ranks.
+function simulate(deps: number[][], reach: boolean[][], order: number[], u: number,
+                  entered: number[], events: string[], at: number): number {
+  const member = order.indexOf(u);
+  if (member === -1 || entered.indexOf(u) !== -1) return at;
+  entered.push(u);
+  events.push("+" + at + ":" + member);
+  for (const v of deps[u]) at = simulate(deps, reach, order, v, entered, events, at);
+  if (at !== member) throw new Error("Inconsistent recursive order");
+  at++;
+  for (let i = entered.length - 1; i >= 0; i--) {
+    const x = entered[i];
+    if (!reach[x][u]) continue;
+    let j = at;
+    while (j < order.length && !reach[x][order[j]]) j++;
+    if (j === order.length) events.push("-" + at + ":" + order.indexOf(x));
+  }
+  return at;
+}
+
+function compare(planner: EvaluationOrder, deps: number[][], ranks: number[], reach: boolean[][], roots: number[],
                  skipStartup: boolean, startup: number[]): number[] {
   const seen = new Array<boolean>(deps.length).fill(false);
   const full: number[] = [];
@@ -20,7 +42,7 @@ function compare(planner: EvaluationOrder, deps: number[][], roots: number[],
   for (const v of full) {
     if (!skipStartup || startup.indexOf(v) === -1) expected.push(v);
   }
-  const actual = planner.plan(roots, skipStartup);
+  const { order: actual, events } = planner.schedule(roots, skipStartup, ranks);
   if (actual.length !== expected.length) {
     throw new Error("Wrong plan length " + JSON.stringify({ deps, roots, skipStartup, startup, expected, actual }));
   }
@@ -29,16 +51,36 @@ function compare(planner: EvaluationOrder, deps: number[][], roots: number[],
       throw new Error("Wrong plan order " + JSON.stringify({ deps, roots, skipStartup, startup, expected, actual }));
     }
   }
+  const entered: number[] = [];
+  const trace: string[] = [];
+  let at = 0;
+  for (const root of roots) at = simulate(deps, reach, expected, root, entered, trace, at);
+  if (at !== expected.length || trace.length !== 2 * at || events.length !== trace.length) {
+    throw new Error("Wrong event count " + JSON.stringify({ deps, roots, skipStartup, startup, trace, events }));
+  }
+  for (let i = 0; i < trace.length; i++) {
+    if (events[i] !== trace[i]) {
+      throw new Error("Wrong event order " + JSON.stringify({ deps, roots, skipStartup, startup, trace, events }));
+    }
+  }
   return expected;
 }
 
 function check(deps: number[][], initial: number[], later: number[]): void {
   const planner = new EvaluationOrder(deps);
-  const startup = compare(planner, deps, initial, false, []);
+  const ranks = componentRanks(deps);
+  const reach: boolean[][] = [];
+  for (let u = 0; u < deps.length; u++) {
+    const seen = new Array<boolean>(deps.length).fill(false);
+    visit(deps, u, seen, []);
+    reach.push(seen);
+  }
+  const startup = compare(planner, deps, ranks, reach, initial, false, []);
   const reads = new EarlyReads(deps);
   const expected = new Array<number>(deps.length).fill(0);
-  for (const order of [startup, compare(planner, deps, later, true, startup),
-      compare(planner, deps, later, false, startup), compare(planner, deps, later, true, startup)]) {
+  for (const order of [startup, compare(planner, deps, ranks, reach, later, true, startup),
+      compare(planner, deps, ranks, reach, later, false, startup),
+      compare(planner, deps, ranks, reach, later, true, startup)]) {
     // At u, take the union of all paths starting in the prefix through u.
     // Start each search one edge out so that u needs a real path to count.
     const reached = new Array<boolean>(deps.length).fill(false);
@@ -76,10 +118,11 @@ for (let n = 0; n <= 4; n++) {
 }
 if (checked !== 66067) throw new Error("Incomplete graph enumeration");
 
-// Same partition, different sibling order. Repeat within a cycle, then
-// overlap two startup roots with a later dependency and leave one unreachable.
+// Commit a leaf before entering the next sibling at the same time. In the
+// cycle, both siblings stay active and commit in reverse entry order.
 check([[2, 1, 2], [], []], [0], [0]);
 check([[2, 1, 2], [0], [0]], [0], [1]);
+// Overlap repeated startup roots with a later load and leave one unreachable.
 check([[2, 2], [2], [], [4, 1], [3, 0], []], [1, 0, 1], [4, 3, 4]);
 check([[1], [0]], [], [1]);
 // A hoisted function can reach a later sibling outside its own cycle.
@@ -89,9 +132,9 @@ check([[], [0]], [0], [1]);
 
 function reject(root: unknown, lazy: boolean): void {
   const planner = new EvaluationOrder([[]]);
-  if (lazy) planner.plan([0], false);
+  if (lazy) planner.schedule([0], false, [0]);
   try {
-    planner.plan([0, root as number], lazy);
+    planner.schedule([0, root as number], lazy, [0]);
   } catch {
     return;
   }
@@ -108,18 +151,36 @@ const depth = 100000;
 const chain: number[][] = [];
 for (let i = 0; i < depth - 1; i++) chain.push([i + 1]);
 chain.push([]);
-const planner = new EvaluationOrder(chain);
-const reads = new EarlyReads(chain);
-const startup = planner.plan([1], false);
-reads.add(startup);
-if (startup.length !== depth - 1) throw new Error("Incomplete chain");
-for (let i = 0; i < startup.length; i++) {
-  if (startup[i] !== depth - i - 1) throw new Error("Wrong order at depth " + i);
+function checkDepth(deps: number[][], cycle: boolean): void {
+  const planner = new EvaluationOrder(deps);
+  const ranks = componentRanks(deps);
+  const reads = new EarlyReads(deps);
+  const root = cycle ? 0 : 1;
+  const n = deps.length - root;
+  const { order, events } = planner.schedule([root], false, ranks);
+  reads.add(order);
+  if (order.length !== n || events.length !== 2 * n) throw new Error("Incomplete chain");
+  for (let i = 0; i < n; i++) {
+    if (order[i] !== deps.length - i - 1) throw new Error("Wrong order at depth " + i);
+    const end = cycle ? n : i + 1;
+    if (events[i] !== "+0:" + (n - i - 1) || events[n + i] !== "-" + end + ":" + i) {
+      throw new Error("Wrong events at depth " + i);
+    }
+  }
+  if (!cycle) {
+    for (let i = 0; i < 4096; i++) {
+      const one = planner.schedule([0], true, ranks);
+      reads.add(one.order);
+      if (one.order.length !== 1 || one.order[0] !== 0 || one.events.length !== 2 ||
+          one.events[0] !== "+0:0" || one.events[1] !== "-1:0") {
+        throw new Error("Incorrect repeated import");
+      }
+    }
+  }
+  if (reads.bits() !== (cycle ? "1" : "0").repeat(deps.length)) throw new Error("Wrong early reads at depth");
 }
-for (let i = 0; i < 4096; i++) {
-  const one = planner.plan([0], true);
-  reads.add(one);
-  if (one.length !== 1 || one[0] !== 0) throw new Error("Incorrect repeated import");
-}
-if (reads.bits() !== "0".repeat(depth)) throw new Error("Spurious early reads on chain");
+checkDepth(chain, false);
+chain[depth - 1].push(0);
+checkDepth(chain, true);
 console.log("PASS evaluation order", checked, "graphs");
+console.log("PASS evaluation events", checked, "graphs");

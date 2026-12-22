@@ -358,6 +358,11 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
     let loads = || dynamic.iter().filter_map(|((_, key), d)| d.as_ref().ok().map(|d| (Some(key), d)))
         .chain(computed.iter().flatten().map(|(_, d)| (None, d)))
         .chain(computed_files.values().flatten().map(|(_, d)| (None, d)));
+    // A require can observe a singleton before its own body starts.
+    // Keep its activity separate from the cached outcome of that body.
+    let watched = |m: P<SourceFile>| guarded.contains(m.file_name()) && !nodelib::is_lib_file(m);
+    let observed: rustc_hash::FxHashSet<_> = all.iter().copied().filter(|&m| watched(m) && !npm.is_cjs(m)).collect();
+    let watch_esm = |m| observed.contains(&m);
     let checked = helper.map(|helper| {
         use crate::module_graph::Plan;
         // A dropped vertex must not disappear from both the postorder and
@@ -378,7 +383,8 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
                 plans.push(Plan { roots: vec![index(target)?], skip_startup, order: indices(eval)? });
             }
         }
-        crate::module_graph::cross_check(std::path::Path::new(&helper), c, files, &lib, &npm, &all, &edges, &plans)
+        crate::module_graph::cross_check(std::path::Path::new(&helper), c, files, &lib, &npm, &all, &edges, &plans,
+            |id| watch_esm(vertices[id as usize]))
     });
 
     for &file in &all {
@@ -393,12 +399,12 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
     // Checked builds use the helper's verified partition and exposure set.
     // Standalone builds use Tarjan and the spans of its components.
     let mut cyclic = rustc_hash::FxHashSet::default();
-    let ranks = if let Some(result) = checked {
+    let (ranks, mut schedules) = if let Some(result) = checked {
         let graph = result.map_err(|e| format!("module graph cross-check: {e}"))?;
         for (file, exposed) in vertices.iter().zip(graph.exposed) {
             if exposed { cyclic.insert(file.file_name().to_string()); }
         }
-        graph.ranks
+        (graph.ranks, Some(graph.events.into_iter()))
     } else {
         let ranks = crate::module_components::native_ranks(&edges);
         let mut mark = |plan: &[P<SourceFile>]| {
@@ -411,31 +417,35 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
         for (_, d) in loads() {
             if let npm::Dyn::Module { eval, .. } = d { mark(eval); }
         }
-        ranks
+        (ranks, None)
     };
     let mut sizes = vec![0; ranks.len()];
     for &rank in &ranks { sizes[rank] += 1; }
-    // A require can observe a singleton before its own body starts.
-    // Keep its activity separate from the cached outcome of that body.
-    let watched = |m: P<SourceFile>| guarded.contains(m.file_name()) && !nodelib::is_lib_file(m);
-    let observed: rustc_hash::FxHashSet<_> = all.iter().copied().filter(|&m| watched(m) && !npm.is_cjs(m)).collect();
-    let watch_esm = |m| observed.contains(&m);
-    let startup = if order.iter().copied().any(watch_esm) {
+    // Consume one row per plan in request order, including empty and
+    // duplicate loads. Equal postorders need not have equal entry times.
+    let mut next_schedule = || schedules.as_mut().map(|s| s.next().expect("checked schedule"));
+    let startup = if let Some(events) = next_schedule() {
+        events
+    } else if order.iter().copied().any(watch_esm) {
         let plan: Vec<_> = order.iter().map(|m| ids[m] as usize).collect();
         let initial: Vec<_> = roots.iter().map(|m| ids[m] as usize).collect();
         crate::module_components::evaluation_events(&edges, &ranks, &plan, &initial, |i, _| watch_esm(order[i]))
     } else { Vec::new() };
     for (_, d) in loads() {
-        if let npm::Dyn::Module { target, eval } = d
-            && eval.iter().any(|&m| watch_esm(m) || (sizes[ranks[ids[&m] as usize]] > 1 && !nodelib::is_lib_file(m)))
+        let npm::Dyn::Module { target, eval } = d else { continue };
+        let schedule = next_schedule();
+        if eval.iter().any(|&m| watch_esm(m) || (sizes[ranks[ids[&m] as usize]] > 1 && !nodelib::is_lib_file(m)))
             && !npm.cycle_events.contains_key(eval)
         {
-            let plan: Vec<_> = eval.iter().map(|m| ids[m] as usize).collect();
-            let events = crate::module_components::evaluation_events(&edges, &ranks, &plan, &[ids[target] as usize],
-                |i, multi| multi || watch_esm(eval[i]));
+            let events = schedule.unwrap_or_else(|| {
+                let plan: Vec<_> = eval.iter().map(|m| ids[m] as usize).collect();
+                crate::module_components::evaluation_events(&edges, &ranks, &plan, &[ids[target] as usize],
+                    |i, multi| multi || watch_esm(eval[i]))
+            });
             npm.cycle_events.insert(eval.clone(), events);
         }
     }
+    debug_assert!(schedules.is_none_or(|s| s.len() == 0));
     npm.require_deps = deps.into_iter().filter(|(m, _)| watched(*m)).map(|(m, row)| {
         (m, row.into_iter().filter_map(|(t, site)| Some((t, site?))).filter(|(t, _)| watched(*t)).collect())
     }).collect();

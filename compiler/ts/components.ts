@@ -17,7 +17,7 @@ export class EvaluationOrder {
     this.next = new Array<number>(deps.length).fill(0);
   }
 
-  plan(roots: number[], skipStartup: boolean): number[] {
+  plan(roots: number[], skipStartup: boolean, trace?: number[]): number[] {
     const { deps, seen, startup, next } = this;
     if (!Array.isArray(roots) || typeof skipStartup !== "boolean" || (this.walk === 0 && skipStartup)) {
       throw new Error("Invalid evaluation plan");
@@ -38,12 +38,14 @@ export class EvaluationOrder {
       seen[root] = walk;
       next[root] = 0;
       stack.push(root);
+      if (trace) trace.push(root);
       while (stack.length > 0) {
         const u = stack[stack.length - 1];
         const j = next[u];
         if (j === deps[u].length) {
           stack.pop();
           order.push(u);
+          if (trace) trace.push(-1);
           if (walk === 1) startup[u] = true;
         } else {
           next[u] = j + 1;
@@ -52,10 +54,45 @@ export class EvaluationOrder {
           seen[v] = walk;
           next[v] = 0;
           stack.push(v);
+          if (trace) trace.push(v);
         }
       }
     }
     return order;
+  }
+
+  // An entry records a vertex. A -1 marks the next body in postorder.
+  // The first entry in a component reaches all of its other members, so
+  // its body finishes last. Keep separate lists even when other components
+  // run between two members. Only allocate for this walk.
+  schedule(roots: number[], skipStartup: boolean, ranks: number[]): { order: number[]; events: string[] } {
+    const trace: number[] = [];
+    const order = this.plan(roots, skipStartup, trace);
+    const positions = new Map<number, number>();
+    for (let i = 0; i < order.length; i++) positions.set(order[i], i);
+    const groups = new Map<number, number[]>();
+    const events: string[] = [];
+    let at = 0;
+    for (const u of trace) {
+      if (u >= 0) {
+        const member = positions.get(u)!;
+        const rank = ranks[u];
+        let group = groups.get(rank);
+        if (!group) {
+          group = [];
+          groups.set(rank, group);
+        }
+        group.push(member);
+        events.push("+" + at + ":" + member);
+      } else {
+        const group = groups.get(ranks[order[at]])!;
+        at++;
+        if (group[0] === at - 1) {
+          for (let j = group.length - 1; j >= 0; j--) events.push("-" + at + ":" + group[j]);
+        }
+      }
+    }
+    return { order, events };
   }
 }
 

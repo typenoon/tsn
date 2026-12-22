@@ -25,7 +25,7 @@ pub enum CycleEvent {
 /// A singleton can be active while one of its dependencies calls back.
 pub fn evaluation_events(
     edges: &[Vec<u32>], ranks: &[usize], order: &[usize], roots: &[usize],
-    track: impl Fn(usize, bool) -> bool,
+    mut track: impl FnMut(usize, bool) -> bool,
 ) -> Vec<CycleEvent> {
     let mut positions = rustc_hash::FxHashMap::default();
     let mut bounds = rustc_hash::FxHashMap::default();
@@ -270,9 +270,17 @@ mod tests {
                 let mut seen = [false; 3];
                 for root in roots { visit(&g, root, &mut seen, &mut steps); }
                 let order: Vec<_> = steps.iter().map(|s| s.0).collect();
+                let full = evaluation_events(&g, &ranks, &order, &roots, |_, _| true);
                 for mask in 0..8 {
                     let watch = |v: usize| mask & (1 << v) != 0;
-                    let mut events = evaluation_events(&g, &ranks, &order, &roots, |i, _| watch(order[i])).into_iter().peekable();
+                    let sparse = evaluation_events(&g, &ranks, &order, &roots, |i, _| watch(order[i]));
+                    // Dropping unobserved events must preserve even the order
+                    // among events at the same body boundary.
+                    assert!(sparse.iter().eq(full.iter().filter(|&&e| {
+                        let (Enter { member, .. } | Commit { member, .. }) = e;
+                        watch(order[member])
+                    })));
+                    let mut events = sparse.into_iter().peekable();
                     let mut active = [false; 3];
                     for at in 0..=steps.len() {
                         while let Some(&event) = events.peek() {

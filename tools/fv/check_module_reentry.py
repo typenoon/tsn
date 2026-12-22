@@ -138,6 +138,8 @@ def build(compiler, backend, root):
         graphs = 2 * (1 << len(EDGES))
         modules = count(r'verified module components \(modules=(\d+)\)', 1 + 5 * graphs)
         plans = count(r'verified module evaluation order \(plans=(\d+)\)', 1 + 3 * graphs + graphs // 2)
+        if count(r'verified module evaluation events \(plans=(\d+)\)', plans) != plans:
+            raise SystemExit('Missing or extra evaluation schedules')
         files = count(r'module graph cross-check passed \(files=(\d+), edges=\d+\)', modules)
         print(f'Checked {files} files, {modules} modules, {plans} plans')
 

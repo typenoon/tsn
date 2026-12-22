@@ -193,6 +193,38 @@ def exposure():
           z.Not(z.Exists([a, b], z.And(edge(a, b), covers(a, b)))))
 
 
+def evaluation():
+    # Within one walk let finish be the last body position in each SCC.
+    # DFS finishes a dependency's component no later than its importer's.
+    pos = z.Function("postorder", V, I)
+    finish = z.Function("finish", I, I)
+    last = z.Function("last", I, V)
+
+    def end(u):
+        return finish(rank(u))
+
+    def bound(u, path):
+        return z.Implies(walk(u, path, y), end(y) <= end(u))
+
+    induction("component finish along a walk", bound,
+              z.Implies(edge(x, v), end(v) <= end(x)))
+    check("no reachable body after component finish",
+          pos(y) <= end(y), walk(x, p, y), bound(x, p), pos(y) > end(x))
+    r = last(rank(x))
+    check("last body is reachable",
+          rank(r) == rank(x), pos(r) == end(x), joined(x, r),
+          z.Not(z.And(walk(x, via(x, r), r), pos(r) == end(x))))
+
+    # Stack top first. Committing a component removes a prefix. Selecting
+    # members before the pop or on the emitted events gives the same order.
+    keep = z.Function("keep", V, B)
+    select = z.RecFunction("select_members", P, P)
+    z.RecAddDefinition(select, [p], z.If(p == nil, nil,
+        z.If(keep(P.head(p)), step(P.head(p), select(P.tail(p))), select(P.tail(p)))))
+    induction("project pending stack across component pop",
+              lambda _, prefix: select(cat(prefix, q)) == cat(select(prefix), select(q)))
+
+
 def controls():
     # Exact two-vertex graphs x,y without self edges. Between distinct
     # vertices reachability is just the direct edge. Choose x as the
@@ -215,5 +247,6 @@ if __name__ == "__main__":
     cycles()
     spans()
     exposure()
+    evaluation()
     controls()
     print("SCC_PROOF_OK")

@@ -1,7 +1,7 @@
 # Checking SCC ranks and DFS postorder spans
 
 Run `python3 tools/fv/verify_scc.py` with `z3-solver` (tested with 5.5.0).
-The [model](verify_scc.py) asks Z3 for counterexamples to 18 obligations.
+The [model](verify_scc.py) asks Z3 for counterexamples to 24 obligations.
 Each must return `unsat`. Four examples must return `sat`. An unknown
 result, a timeout or an unexpected answer fails the check.
 
@@ -148,6 +148,30 @@ stack and pop them together at their component's last body. The last
 body can belong to an unobserved member. This argument assumes a fresh
 walk without exceptions. Cache replay and exception unwinding require
 separate checks.
+
+### Checking event sequences
+
+TypeScript groups first entries by component. At the first member's
+return it emits the group's commits in reverse entry order. Rust checks
+this sequence against a single pending stack. The independent small-graph
+test searches for the last body reachable from each entered vertex.
+It includes zero-length paths. Every member can reach its component's
+last body. No member can reach a later body, by the edge inequality in
+step 2. Z3 checks both claims using the rank certificate, the last-member
+bounds and induction along a walk. The edge inequality and the identity
+of the last member remain traversal premises.
+
+For any fixed subset of observed members, selecting just their events
+from a full trace gives the same trace as tracking only those members
+throughout DFS. Keep positions in the original postorder. On entry, push
+the member if selected. At a component's last body, the members to pop
+are a prefix of the stack written top first, by nesting. For arbitrary
+lists P and Q, Z3 checks by induction that selecting members of P followed
+by Q yields the concatenation of the two selections. Thus the same pop
+emits the selected commits in order and leaves the selected remainder.
+Even an unobserved last member can trigger a pop. The Rust test checks
+the entire sequence for every subset on three-vertex graphs with three
+root schedules.
 
 Run [check_module_reentry.py](check_module_reentry.py) with Node 24 on
 PATH and a tsn compiler path, selecting `--backend forge` or `--backend c`.

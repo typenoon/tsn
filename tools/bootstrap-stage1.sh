@@ -56,7 +56,7 @@ if (( graph_mode )); then
     "$stage0" build --no-cache --backend forge "$graph_entry" -o "$scratch/seed"
 fi
 
-# The Rust core reports success after checking edges, ranks, orders, early reads and exit status.
+# The Rust core reports success after checking edges, ranks, orders, events, early reads and exit status.
 # Reject a skipped check, an empty graph, or a fallback to a different backend.
 stage_build() {
     if (( !graph_mode )); then "$@"; return; fi
@@ -75,6 +75,10 @@ stage_build() {
     fi
     if [[ $(grep -Ec '^tsn: verified module evaluation order \(plans=[1-9][0-9]*\)$' "$log") != 1 ]]; then
         echo "bootstrap: expected exactly one evaluation order check" >&2
+        return 1
+    fi
+    if [[ $(grep -Ec '^tsn: verified module evaluation events \(plans=[1-9][0-9]*\)$' "$log") != 1 ]]; then
+        echo "bootstrap: expected exactly one evaluation event check" >&2
         return 1
     fi
     if [[ $(grep -Ec '^tsn: verified early module reads \(exposed=[0-9]+\)$' "$log") != 1 ]]; then

@@ -1,4 +1,5 @@
 //! Normalized literal edges from the compiler's live module tables.
+use crate::module_components::{CycleEvent, evaluation_events};
 use crate::{compile, nodelib, npm, resolve, snapshot};
 use std::io::{BufRead, BufReader, BufWriter, Error, Read, Result, Write};
 use std::path::Path;
@@ -138,6 +139,7 @@ pub struct Plan {
 pub struct CheckedGraph {
     pub ranks: Vec<usize>,
     pub exposed: Vec<bool>,
+    pub events: Vec<Vec<CycleEvent>>,
 }
 
 fn indices(out: &mut Vec<u8>, row: &[u32]) -> Result<()> {
@@ -220,8 +222,13 @@ fn expect_row(reader: &mut impl BufRead, fields: &[(&str, String)], location: &s
     Ok(())
 }
 
-fn check_orders(reader: &mut impl BufRead, plans: &[Plan]) -> Result<()> {
+fn check_orders(
+    reader: &mut impl BufRead, plans: &[Plan], deps: &[Vec<u32>], ranks: &[usize],
+    watch: impl Fn(u32) -> bool,
+) -> Result<Vec<Vec<CycleEvent>>> {
+    use CycleEvent::{Commit, Enter};
     use std::fmt::Write as _;
+    let mut schedules = Vec::with_capacity(plans.len());
     for (i, plan) in plans.iter().enumerate() {
         let mut line = String::from("TSN-ORDER/1");
         for id in &plan.order {
@@ -229,8 +236,34 @@ fn check_orders(reader: &mut impl BufRead, plans: &[Plan]) -> Result<()> {
         }
         line.push('\n');
         expect_row(reader, &[("order", line)], &format!("evaluation plan {}", i + 1))?;
+
+        // Check the complete schedule, including unobserved members. The
+        // helper groups entries by component. Our independent DFS uses one
+        // pending stack. Match canonical bytes before keeping the projection
+        // used by lowering, without parsing untrusted offsets as indices.
+        let order: Vec<_> = plan.order.iter().map(|&id| id as usize).collect();
+        let roots: Vec<_> = plan.roots.iter().map(|&id| id as usize).collect();
+        let mut keep = vec![false; order.len()];
+        let events = evaluation_events(deps, ranks, &order, &roots, |member, multi| {
+            // Only later loads need to replay a whole component's failure.
+            keep[member] = (i != 0 && multi) || watch(plan.order[member]);
+            true
+        });
+        let mut line = String::from("TSN-EVENTS/1");
+        let mut selected = Vec::new();
+        for event in events {
+            let (sign, at, member) = match event {
+                Enter { at, member } => ('+', at, member),
+                Commit { at, member } => ('-', at, member),
+            };
+            write!(&mut line, " {sign}{at}:{member}").unwrap();
+            if keep[member] { selected.push(event); }
+        }
+        line.push('\n');
+        expect_row(reader, &[("events", line)], &format!("evaluation events for plan {}", i + 1))?;
+        schedules.push(selected);
     }
-    Ok(())
+    Ok(schedules)
 }
 
 // TypeScript uses individual edges. Check its answer against whole component
@@ -265,6 +298,7 @@ pub fn cross_check(
     emitted: &[P<SourceFile>],
     deps: &[Vec<u32>],
     plans: &[Plan],
+    watch: impl Fn(u32) -> bool,
 ) -> Result<CheckedGraph> {
     let sources = sources(files);
     let input = request(checker, &sources, npm, emitted, deps, plans)?;
@@ -292,12 +326,12 @@ pub fn cross_check(
         let trailer = [("count", format!("TSN-GRAPH/2 {count}\n"))];
         expect_row(&mut reader, &trailer, &format!("trailer after edge {count}"))?;
         let ranks = crate::module_components::read_ranks(&mut reader, deps)?;
-        check_orders(&mut reader, plans)?;
+        let events = check_orders(&mut reader, plans, deps, &ranks, watch)?;
         let exposed = read_exposed(&mut reader, deps, &ranks, plans)?;
         if !reader.fill_buf()?.is_empty() {
             return Err(Error::other(format!("unexpected output after {count} edges")));
         }
-        Ok(CheckedGraph { ranks, exposed })
+        Ok(CheckedGraph { ranks, exposed, events })
     });
     if checked.is_err() {
         let _ = child.kill();
@@ -312,6 +346,7 @@ pub fn cross_check(
     eprintln!("tsn: module graph cross-check passed (files={}, edges={count})", sources.len());
     eprintln!("tsn: verified module components (modules={})", graph.ranks.len());
     eprintln!("tsn: verified module evaluation order (plans={})", plans.len());
+    eprintln!("tsn: verified module evaluation events (plans={})", graph.events.len());
     eprintln!("tsn: verified early module reads (exposed={})", graph.exposed.iter().filter(|&&b| b).count());
     Ok(graph)
 }
@@ -341,18 +376,45 @@ mod tests {
 
     #[test]
     fn orders_require_exact_ids_and_one_line_per_plan_even_when_empty() {
+        let deps = [vec![1], vec![2], vec![]];
+        let ranks = [0, 1, 2];
         let plans = [
             Plan { roots: vec![0], skip_startup: false, order: vec![2, 1, 0] },
             Plan { roots: vec![1], skip_startup: true, order: vec![] },
         ];
-        let mut valid = &b"TSN-ORDER/1 2 1 0\nTSN-ORDER/1\nextra"[..];
-        check_orders(&mut valid, &plans).unwrap();
+        let read = |r: &mut &[u8]| check_orders(r, &plans, &deps, &ranks, |_| false);
+        let events = "TSN-EVENTS/1 +0:2 +0:1 +0:0 -1:0 -2:1 -3:2\n";
+        let rows = format!("TSN-ORDER/1 2 1 0\n{events}TSN-ORDER/1\nTSN-EVENTS/1\n");
+        let input = format!("{rows}extra");
+        let mut valid = input.as_bytes();
+        assert_eq!(read(&mut valid).unwrap(), [vec![], vec![]]);
         assert_eq!(valid, b"extra");
         for bad in ["1 2 0", "2 1 0 0", "2 0", "2 01 0", "2 1 0 "] {
-            let line = format!("TSN-ORDER/1 {bad}\nTSN-ORDER/1\n");
-            assert!(check_orders(&mut line.as_bytes(), &plans).is_err());
+            assert!(read(&mut rows.replace("2 1 0", bad).as_bytes()).is_err());
         }
-        assert!(check_orders(&mut &b"TSN-ORDER/1 2 1 0\n"[..], &plans).is_err());
+        for bad in ["-0:2", "+0:1", "+0:02", "+00:2", "+0:9999999999999", "+1:2", "+0:2 ", ""] {
+            assert!(read(&mut rows.replace("+0:2", bad).as_bytes()).is_err());
+        }
+        for end in 0..rows.len() { assert!(read(&mut &rows.as_bytes()[..end]).is_err()); }
+    }
+
+    #[test]
+    fn identical_postorders_can_have_different_entry_times() {
+        use CycleEvent::{Commit, Enter};
+        let deps = [vec![], vec![0]];
+        let plans = [
+            Plan { roots: vec![0, 1], skip_startup: false, order: vec![0, 1] },
+            Plan { roots: vec![1], skip_startup: false, order: vec![0, 1] },
+        ];
+        let roots = "TSN-ORDER/1 0 1\nTSN-EVENTS/1 +0:0 -1:0 +1:1 -2:1\n";
+        let load = "TSN-ORDER/1 0 1\nTSN-EVENTS/1 +0:1 +0:0 -1:0 -2:1\n";
+        let read = |s: &str| check_orders(&mut s.as_bytes(), &plans, &deps, &[1, 0], |v| v == 1);
+        assert_eq!(read(&format!("{roots}{load}")).unwrap(), [
+            vec![Enter { at: 1, member: 1 }, Commit { at: 2, member: 1 }],
+            vec![Enter { at: 0, member: 1 }, Commit { at: 2, member: 1 }],
+        ]);
+        assert!(read(&format!("{roots}{roots}")).is_err());
+        assert!(read(&format!("{load}{roots}")).is_err());
     }
 
     #[test]

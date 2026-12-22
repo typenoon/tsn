@@ -30,9 +30,10 @@ if (input === "--check-v2") {
     const planner = new EvaluationOrder(request.deps);
     const reads = new EarlyReads(request.deps);
     for (const plan of request.plans) {
-      const order = planner.plan(plan.roots, plan.skipStartup);
+      const { order, events } = planner.schedule(plan.roots, plan.skipStartup, ranks);
       reads.add(order);
       console.log("TSN-ORDER/1" + (order.length ? " " + order.join(" ") : ""));
+      console.log("TSN-EVENTS/1" + (events.length ? " " + events.join(" ") : ""));
     }
     console.log("TSN-EXPOSED/1 " + reads.bits());
   }
