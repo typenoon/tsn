@@ -14,13 +14,16 @@ export type ModuleEdge = [
 const unresolved: Target = ["unresolved", null];
 
 // tsrs_ast::Kind values pinned by the TSNS encoder.
+const IDENTIFIER = 79;
 const EXPORT_KEYWORD = 94;
+const META_PROPERTY = 238;
 const IMPORT_DECLARATION = 274;
 const EXPORT_ASSIGNMENT = 279;
 const EXPORT_DECLARATION = 280;
 
 function hasEsmSyntax(snapshot: Snapshot, file: number): boolean {
-  const root = snapshot.node(snapshot.file(file).root);
+  const source = snapshot.file(file);
+  const root = snapshot.node(source.root);
   for (let i = 0; i < root.childCount; i++) {
     const statement = snapshot.node(root.firstChild + i);
     if (statement.kind === IMPORT_DECLARATION || statement.kind === EXPORT_DECLARATION ||
@@ -28,6 +31,14 @@ function hasEsmSyntax(snapshot: Snapshot, file: number): boolean {
     for (let j = 0; j < statement.childCount; j++) {
       if (snapshot.node(statement.firstChild + j).kind === EXPORT_KEYWORD) return true;
     }
+  }
+  // The TSNS node range includes nested expressions. A MetaProperty's
+  // name distinguishes import.meta from new.target.
+  for (let i = source.root; i < source.root + source.nodeCount; i++) {
+    const node = snapshot.node(i);
+    if (node.kind !== META_PROPERTY || node.childCount !== 1) continue;
+    const name = snapshot.node(node.firstChild);
+    if (name.kind === IDENTIFIER && name.text !== NONE && snapshot.string(name.text) === "meta") return true;
   }
   return false;
 }
@@ -42,7 +53,7 @@ export function moduleEdges(snapshot: Snapshot, fs: Fs, nodeLib: string): Module
       const node = snapshot.node(site.node);
       sites.push({ ...site, start: node.start, end: node.end });
     }
-    files.push({ path, sites, esmSyntax: hasEsmSyntax(snapshot, file) });
+    files.push({ path, sites, esmSyntax: path.endsWith(".js") && hasEsmSyntax(snapshot, file) });
   }
   return resolveEdges(files, fs, nodeLib);
 }

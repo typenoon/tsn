@@ -9,11 +9,11 @@
 //! a module with top-level await in the graph to run is
 //! not compiled, and the program stops there if the import() runs (npm::Dyn::Refused).
 //!
-//! `import.meta` (Node 24): `url`, `filename`, `dirname` and `import.meta.resolve("literal")`, all compile-time
-//! strings. The module's path is the real path of the file compiled (Node's is the file run; the same when the program
-//! runs where it was compiled, as for CommonJS `__filename`, hir_cjs.rs). `import.meta` as a value (the object itself)
-//! and `import.meta.resolve` of a non-literal are refused.
+//! `import.meta` (Node 24): read-only uses of `url`, `filename`, `dirname` and `main` can be constants.
+//! The path names the source file, while `main` identifies the entry module. Escaping or mutating the
+//! object preserves its identity and properties at runtime. Dynamic resolution uses `node:module`.
 use super::*;
+use tsrs_ast::is_import_meta;
 use crate::{nodelib, npm, resolve};
 
 /// `file:` URL of an absolute POSIX path (Node's pathToFileURL: `%` and the URL path percent-encode set — C0 controls,
@@ -260,17 +260,13 @@ pub(crate) fn has_top_level_await(n: P<Node>) -> bool {
     found
 }
 
-fn is_import_meta(n: P<Node>) -> bool {
-    n.kind() == Kind::MetaProperty && n.as_meta_property().keyword_token == Kind::ImportKeyword
-}
-
 impl Lower<'_> {
     fn meta_path(&self) -> String {
         let f = self.file.file_name();
         std::fs::canonicalize(f).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| f.to_string())
     }
 
-    /// Expression hook: `import.meta.url` / `.filename` / `.dirname`, `import.meta.resolve("m")`, bare `import.meta`.
+    /// Expression hook for `import.meta`, its constant properties and `import.meta.resolve("m")`.
     pub(super) fn import_meta(&mut self, n: P<Node>) -> Res<Option<EK>> {
         match n.kind() {
             Kind::MetaProperty if is_import_meta(n) && self.npm.meta_object.contains(self.file.file_name()) => self.meta_object(n).map(Some),
@@ -278,13 +274,16 @@ impl Lower<'_> {
             // (the module uses the object itself: its members are ordinary properties)
             Kind::PropertyAccessExpression if self.npm.meta_object.contains(self.file.file_name()) => Ok(None),
             Kind::PropertyAccessExpression if is_import_meta(n.as_property_access_expression().expression) => {
+                let name = n.as_property_access_expression().name.text();
+                if name == "main" && !self.npm.is_cjs(self.file) {
+                    return Ok(Some(EK::Bool(self.file.file_name() == self.npm.entry)));
+                }
                 let path = self.meta_path();
-                Ok(Some(match n.as_property_access_expression().name.text() {
+                Ok(Some(match name {
                     "url" => EK::Str(file_url(&path)),
                     "filename" => EK::Str(path),
                     "dirname" => EK::Str(path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d }).unwrap_or(".").to_string()),
                     "resolve" => return self.err(n, "import.meta.resolve other than called with a string literal"),
-                    // (`main` and anything else: not modelled)
                     other => return self.err(n, &format!("import.meta.{other}")),
                 }))
             }
@@ -293,6 +292,11 @@ impl Lower<'_> {
                 let c = n.as_call_expression();
                 let callee = c.expression;
                 if callee.kind() != Kind::PropertyAccessExpression || !is_import_meta(callee.as_property_access_expression().expression) || callee.as_property_access_expression().name.text() != "resolve" {
+                    return Ok(None);
+                }
+                // An alias may have replaced or deleted the method, even for
+                // a literal argument. Dispatch through the actual object.
+                if self.npm.meta_object.contains(self.file.file_name()) {
                     return Ok(None);
                 }
                 let args = c.arguments.nodes();

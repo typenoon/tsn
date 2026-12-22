@@ -322,25 +322,35 @@ pub fn uses_resolver_value(f: P<SourceFile>) -> bool {
     found
 }
 
-/// An ES module that uses its `import.meta` object other than by reading `import.meta.url` / `.filename` / `.dirname` or
-/// calling `import.meta.resolve(x)` (then those are compile-time constants): it gets a real object (hir_meta.rs).
+/// Only fold reads. An assignment (including a pattern, update or loop target)
+/// or deletion anywhere in the file makes the property mutable for all reads.
+fn meta_read(mut member: P<Node>) -> bool {
+    while let Some(p) = member.parent().filter(|&p| tsrs_ast::is_outer_expression(p, tsrs_ast::OuterExpressionKinds::All)) {
+        member = p;
+    }
+    !tsrs_ast::is_assignment_target(member) && !member.parent().is_some_and(|p| match p.kind() {
+        Kind::DeleteExpression => true,
+        Kind::CallExpression | Kind::NewExpression => p.expression() == Some(member),
+        Kind::TaggedTemplateExpression => p.as_tagged_template_expression().tag == member,
+        _ => false,
+    })
+}
+
+/// Keep a real per-module object unless every use is a constant property read
+/// or a direct call to `import.meta.resolve` (hir_meta.rs).
 pub fn uses_meta_object(f: P<SourceFile>) -> bool {
-    if !f.text().contains("import.meta") {
+    if !f.as_node().flags().intersects(tsrs_ast::NodeFlags::PossiblyContainsImportMeta) {
         return false;
     }
     let mut found = false;
     walk(f.as_node(), &mut |n| {
-        if found || n.kind() != Kind::MetaProperty || n.as_meta_property().keyword_token != Kind::ImportKeyword {
+        if found || !tsrs_ast::is_import_meta(n) {
             return;
         }
         let constant = n.parent().is_some_and(|p| {
-            p.kind() == Kind::PropertyAccessExpression
+            p.kind() == Kind::PropertyAccessExpression && p.question_dot_token().is_none()
                 && match p.as_property_access_expression().name.text() {
-                    "url" | "filename" | "dirname" => !p.parent().is_some_and(|g| match g.kind() {
-                        Kind::BinaryExpression => g.as_binary_expression().left == p && is_assignment(g.as_binary_expression().operator_token.kind()),
-                        Kind::DeleteExpression | Kind::PrefixUnaryExpression | Kind::PostfixUnaryExpression => true,
-                        _ => false,
-                    }),
+                    "url" | "filename" | "dirname" | "main" => meta_read(p),
                     "resolve" => p.parent().is_some_and(|g| g.kind() == Kind::CallExpression && g.as_call_expression().expression == p),
                     _ => false,
                 }
@@ -353,7 +363,7 @@ pub fn uses_meta_object(f: P<SourceFile>) -> bool {
 /// An ES module that calls `import.meta.resolve(expr)` with a runtime specifier or constructs an `import.meta` object
 /// (whose `.resolve` method resolves at runtime via `node:module`'s `__importMetaResolve`).
 pub fn uses_runtime_meta_resolve(f: P<SourceFile>) -> bool {
-    if !f.text().contains("import.meta") {
+    if !f.as_node().flags().intersects(tsrs_ast::NodeFlags::PossiblyContainsImportMeta) {
         return false;
     }
     if uses_meta_object(f) {
@@ -370,7 +380,7 @@ pub fn uses_runtime_meta_resolve(f: P<SourceFile>) -> bool {
             return;
         }
         let pa = callee.as_property_access_expression();
-        if pa.name.text() != "resolve" || pa.expression.kind() != Kind::MetaProperty || pa.expression.as_meta_property().keyword_token != Kind::ImportKeyword {
+        if pa.name.text() != "resolve" || !tsrs_ast::is_import_meta(pa.expression) {
             return;
         }
         let args = c.arguments.nodes();
@@ -381,8 +391,30 @@ pub fn uses_runtime_meta_resolve(f: P<SourceFile>) -> bool {
     found
 }
 
-fn is_assignment(k: Kind) -> bool {
-    k >= Kind::EqualsToken && k <= Kind::CaretEqualsToken
+#[test]
+fn import_meta_main_requires_no_runtime_resolver_for_plain_reads() {
+    for (source, object) in [
+        ("if (import.meta.main) run();", false),
+        ("if (!import.meta.main) returnValue();", false),
+        ("const flags = [import.meta.main, import.meta.url];", false),
+        ("const m = import.meta; m.main = false;", true),
+        ("import /* gap */ .meta.main = false;", true),
+        ("(import.meta.main as any) ||= true;", true),
+        ("delete (import.meta.main);", true),
+        ("import.meta.main++;", true),
+        ("({ entry: import.meta.main } = flags);", true),
+        ("[import.meta.main] = flags;", true),
+        ("for (import.meta.main of flags) {}", true),
+    ] {
+        let opts = tsrs_ast::SourceFileParseOptions {
+            file_name: "/test.ts".into(),
+            path: tsrs_core::tspath::Path::new("/test.ts"),
+            external_module_indicator_options: Default::default(),
+        };
+        let f = tsrs_parser::parse_source_file(opts, source, tsrs_core::ScriptKind::TS);
+        assert_eq!(uses_meta_object(f), object, "{source}");
+        assert_eq!(uses_runtime_meta_resolve(f), object, "{source}");
+    }
 }
 
 /// `import("lit")` (also `import("lit" as string)`): the string literal specifier of a dynamic import with one argument.
@@ -569,12 +601,17 @@ pub fn jsdoc_signature(s: P<Node>) -> bool {
     s.flags().intersects(tsrs_ast::NodeFlags::Reparsed) || (s.kind() == Kind::FunctionDeclaration && s.body().is_none())
 }
 
-/// ES module syntax at the top level (Node's detection for a `.js` file under no package.json `"type"`).
+/// Static imports/exports or an `import.meta` anywhere in the file. The latter
+/// also determines entry microtask order when there are no static imports.
 pub fn has_esm_syntax(f: P<SourceFile>) -> bool {
     f.as_node().statements().iter().any(|s| {
         matches!(s.kind(), Kind::ImportDeclaration | Kind::ExportDeclaration | Kind::ExportAssignment)
             || s.modifiers().is_some_and(|m| m.nodes().iter().any(|x| x.kind() == Kind::ExportKeyword))
-    })
+    }) || (f.as_node().flags().intersects(tsrs_ast::NodeFlags::PossiblyContainsImportMeta) && contains_import_meta(f.as_node()))
+}
+
+fn contains_import_meta(n: P<Node>) -> bool {
+    tsrs_ast::is_import_meta(n) || n.for_each_child(&mut contains_import_meta)
 }
 
 fn dir_of(name: &str) -> &Path {

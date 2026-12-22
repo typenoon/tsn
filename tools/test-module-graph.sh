@@ -90,6 +90,9 @@ if case == "mod_06_reexport_barrel":
         ("barrel.ts", "export", "./zone.ts", "checker"),
         ("main.ts", "import", "./barrel.ts", "checker"),
     ]
+elif case == "v2_npm_25_node_meta_main":
+    has("main.ts", "import", "./probe.js", "esm", "probe.js")
+    has("main.ts", "import", "./plain.js", "cjs", "plain.js")
 elif case == "v2_npm_14_ts_reexport_pkg":
     has("main.ts", "dynamic", "./lazy.ts", "checker", "lazy.ts")
     has("lib.ts", "export", "pk", "esm", "node_modules/pk/index.js")
@@ -133,7 +136,7 @@ PY
 }
 
 for project in tests/cases-multi/{mod_06_reexport_barrel,cjs_m01_nested_dep} \
-    tests/v2/{v2_npm_14_ts_reexport_pkg,v2_npm_03_node_require,v2_npm_07_node_dynimport,v2_npm_15_require_esm,v2_npm_hash_and_node_addon,v2_npm_05_json,v2_npm_11_dynimport_missing,v2_npm_20_import_aliases}; do
+    tests/v2/{v2_npm_14_ts_reexport_pkg,v2_npm_03_node_require,v2_npm_07_node_dynimport,v2_npm_15_require_esm,v2_npm_hash_and_node_addon,v2_npm_05_json,v2_npm_11_dynimport_missing,v2_npm_20_import_aliases,v2_npm_25_node_meta_main}; do
     compare_graph "$project/main.ts"
 done
 compare_graph tests/v2/v2_npm_text_assets/tsconfig.json
