@@ -1,4 +1,4 @@
-import { componentRanks, EvaluationOrder } from "./components.ts";
+import { componentRanks, EarlyReads, EvaluationOrder } from "./components.ts";
 import { mayEmit } from "./emit-policy.ts";
 import { readFileSync } from "node:fs";
 import { moduleEdges, resolveEdges, type GraphFile } from "./module-graph.ts";
@@ -28,10 +28,13 @@ if (input === "--check-v2") {
   if (request.plans !== undefined) {
     if (!Array.isArray(request.plans) || request.plans.length === 0) process.exit(2);
     const planner = new EvaluationOrder(request.deps);
+    const reads = new EarlyReads(request.deps);
     for (const plan of request.plans) {
       const order = planner.plan(plan.roots, plan.skipStartup);
+      reads.add(order);
       console.log("TSN-ORDER/1" + (order.length ? " " + order.join(" ") : ""));
     }
+    console.log("TSN-EXPOSED/1 " + reads.bits());
   }
 } else {
   const snapshot = readSnapshot(readFileSync(input));

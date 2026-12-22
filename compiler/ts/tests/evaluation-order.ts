@@ -1,6 +1,6 @@
 // The small-graph oracle follows the recursive rule directly. Visit each
 // module once and append it after its dependencies, in declaration order.
-import { EvaluationOrder } from "../components.ts";
+import { EarlyReads, EvaluationOrder } from "../components.ts";
 
 function visit(deps: number[][], u: number, seen: boolean[], out: number[]): void {
   if (seen[u]) return;
@@ -35,9 +35,23 @@ function compare(planner: EvaluationOrder, deps: number[][], roots: number[],
 function check(deps: number[][], initial: number[], later: number[]): void {
   const planner = new EvaluationOrder(deps);
   const startup = compare(planner, deps, initial, false, []);
-  compare(planner, deps, later, true, startup);
-  compare(planner, deps, later, false, startup);
-  compare(planner, deps, later, true, startup);
+  const reads = new EarlyReads(deps);
+  const expected = new Array<number>(deps.length).fill(0);
+  for (const order of [startup, compare(planner, deps, later, true, startup),
+      compare(planner, deps, later, false, startup), compare(planner, deps, later, true, startup)]) {
+    // At u, take the union of all paths starting in the prefix through u.
+    // Start each search one edge out so that u needs a real path to count.
+    const reached = new Array<boolean>(deps.length).fill(false);
+    for (const u of order) {
+      for (const v of deps[u]) visit(deps, v, reached, []);
+      if (reached[u]) expected[u] = 1;
+    }
+    reads.add(order);
+    const actual = reads.bits();
+    if (actual !== expected.join("")) {
+      throw new Error("Wrong early reads " + JSON.stringify({ deps, order, expected, actual }));
+    }
+  }
 }
 
 // All directed graphs through four vertices, including self-edges.
@@ -68,6 +82,10 @@ check([[2, 1, 2], [], []], [0], [0]);
 check([[2, 1, 2], [0], [0]], [0], [1]);
 check([[2, 2], [2], [], [4, 1], [3, 0], []], [1, 0, 1], [4, 3, 4]);
 check([[1], [0]], [], [1]);
+// A hoisted function can reach a later sibling outside its own cycle.
+check([[1, 2], [0], []], [0], [1]);
+// The startup vertex must not keep its position in a later one-node plan.
+check([[], [0]], [0], [1]);
 
 function reject(root: unknown, lazy: boolean): void {
   const planner = new EvaluationOrder([[]]);
@@ -91,13 +109,17 @@ const chain: number[][] = [];
 for (let i = 0; i < depth - 1; i++) chain.push([i + 1]);
 chain.push([]);
 const planner = new EvaluationOrder(chain);
+const reads = new EarlyReads(chain);
 const startup = planner.plan([1], false);
+reads.add(startup);
 if (startup.length !== depth - 1) throw new Error("Incomplete chain");
 for (let i = 0; i < startup.length; i++) {
   if (startup[i] !== depth - i - 1) throw new Error("Wrong order at depth " + i);
 }
 for (let i = 0; i < 4096; i++) {
   const one = planner.plan([0], true);
+  reads.add(one);
   if (one.length !== 1 || one[0] !== 0) throw new Error("Incorrect repeated import");
 }
+if (reads.bits() !== "0".repeat(depth)) throw new Error("Spurious early reads on chain");
 console.log("PASS evaluation order", checked, "graphs");

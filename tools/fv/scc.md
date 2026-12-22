@@ -1,7 +1,7 @@
 # Checking SCC ranks and DFS postorder spans
 
 Run `python3 tools/fv/verify_scc.py` with `z3-solver` (tested with 5.5.0).
-The [model](verify_scc.py) asks Z3 for counterexamples to 14 obligations.
+The [model](verify_scc.py) asks Z3 for counterexamples to 18 obligations.
 Each must return `unsat`. Four examples must return `sat`. An unknown
 result, a timeout or an unexpected answer fails the check.
 
@@ -51,6 +51,33 @@ A. The script checks this three-vertex example. The other three examples
 show that dropping the edge order or either representative search can
 admit incorrect partitions on just two vertices.
 
+## Two ways to compute the same early-read set
+
+Work in a single plan. Give each vertex its distinct integer position in
+DFS postorder. For dynamic imports, vertices skipped because they ran at
+startup are outside the plan. The startup closure has no outgoing edges,
+so a walk between two retained vertices cannot pass through a skipped vertex.
+
+* Rust marks the closed interval from the first to the last member of
+  each component with at least two members.
+* TypeScript marks the closed interval of each increasing edge.
+* Both also mark each vertex with a self-edge.
+
+Every increasing edge lies within a component by the DFS premise.
+Conversely, take the first and last positions of a nontrivial component.
+There is a walk from the first member to the last. For any position k
+in the interval, cut immediately before k, except at the first position
+where we cut immediately after it. The walk must cross this cut in the
+increasing direction. Its crossing edge covers k, including when k is
+the position of a sibling outside the component. The model checks both
+implications and the induction on a walk crossing an arbitrary cut.
+
+The TypeScript scan retains the greatest endpoint seen so far. The
+current position is covered if it is at most that endpoint. Clear each
+vertex's position after scanning its outgoing edges. This keeps self-edges
+visible and prevents stale positions in the next plan. Only the union of
+the resulting sets passes from one plan to another.
+
 ## Scope
 
 The induction scheme and the applications of previously established
@@ -80,7 +107,9 @@ A synchronous require keeps the full traversal.
 
 `tools/test-module-graph.sh` checks the iterative implementation against
 a recursive oracle on all directed graphs through four vertices with
-fixed root schedules. It also checks other root and neighbor orders,
+fixed root schedules. For each prefix the oracle follows nonempty paths
+from its members and checks whether they reach the current vertex.
+It also checks other root and neighbor orders,
 deep graphs and deliberately swapped startup and lazy answers. For a
 separate end-to-end check, [125 ordered three-module graphs](module_order_cases.py)
 log their side effects across startup and repeated dynamic imports.

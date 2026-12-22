@@ -60,6 +60,48 @@ export class EvaluationOrder {
 }
 
 /**
+ * Collect modules reachable by a nonempty path from a module at or before
+ * their own position in a plan. In DFS postorder an edge i -> j with i < j
+ * leads to an ancestor. Its subtree includes every position in [i, j], so
+ * i can reach all of them through j. A self-edge covers just i.
+ *
+ * Conversely, on a nonempty path from a position <= k to k, the first edge
+ * arriving at or beyond k spans k. Skipped startup modules have no edges
+ * back into the plan. Only the resulting bits carry over between plans.
+ */
+export class EarlyReads {
+  private deps: number[][];
+  private positions: number[];
+  private exposed: number[];
+
+  constructor(deps: number[][]) {
+    this.deps = deps;
+    this.positions = new Array<number>(deps.length).fill(-1);
+    this.exposed = new Array<number>(deps.length).fill(0);
+  }
+
+  add(order: number[]): void {
+    const { deps, positions, exposed } = this;
+    for (let i = 0; i < order.length; i++) positions[order[i]] = i;
+    let end = -1;
+    for (let i = 0; i < order.length; i++) {
+      const u = order[i];
+      for (const v of deps[u]) {
+        if (positions[v] > end) end = positions[v];
+      }
+      if (i <= end) exposed[u] = 1;
+      // Earlier targets cannot cover a later position. Reset only this
+      // plan's entries, leaving absent targets at -1 even on a tiny import.
+      positions[u] = -1;
+    }
+  }
+
+  bits(): string {
+    return this.exposed.join("");
+  }
+}
+
+/**
  * Dense topological ranks of the strongly connected components. Each edge
  * points from an importer to a dependency, so ranks never decrease along it.
  * Both passes of Kosaraju's algorithm use explicit stacks for deep graphs.

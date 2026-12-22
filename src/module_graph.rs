@@ -135,6 +135,11 @@ pub struct Plan {
     pub order: Vec<u32>,
 }
 
+pub struct CheckedGraph {
+    pub ranks: Vec<usize>,
+    pub exposed: Vec<bool>,
+}
+
 fn indices(out: &mut Vec<u8>, row: &[u32]) -> Result<()> {
     out.push(b'[');
     for (j, v) in row.iter().enumerate() {
@@ -228,6 +233,29 @@ fn check_orders(reader: &mut impl BufRead, plans: &[Plan]) -> Result<()> {
     Ok(())
 }
 
+// TypeScript uses individual edges. Check its answer against whole component
+// spans on each verified walk before trusting either a set or a cleared bit.
+fn read_exposed(reader: &mut impl BufRead, deps: &[Vec<u32>], ranks: &[usize], plans: &[Plan]) -> Result<Vec<bool>> {
+    const PREFIX: &[u8] = b"TSN-EXPOSED/1 ";
+    let mut line = Vec::new();
+    let size = PREFIX.len() + deps.len() + 1;
+    reader.take(size as u64).read_until(b'\n', &mut line)?;
+    if line.len() != size || !line.starts_with(PREFIX) || !line.ends_with(b"\n") {
+        return Err(Error::other("invalid module exposure certificate"));
+    }
+    let mut expected = vec![false; deps.len()];
+    for plan in plans {
+        let order: Vec<_> = plan.order.iter().map(|&id| id as usize).collect();
+        crate::module_components::mark_exposed(deps, ranks, &order, |i| expected[i] = true);
+    }
+    line[PREFIX.len()..size - 1].iter().enumerate().map(|(i, &bit)| {
+        if bit != b'0' + u8::from(expected[i]) {
+            return Err(Error::other(format!("module exposure mismatch at vertex {i}")));
+        }
+        Ok(bit == b'1')
+    }).collect()
+}
+
 pub fn cross_check(
     helper: &Path,
     checker: &mut Checker,
@@ -237,7 +265,7 @@ pub fn cross_check(
     emitted: &[P<SourceFile>],
     deps: &[Vec<u32>],
     plans: &[Plan],
-) -> Result<Vec<usize>> {
+) -> Result<CheckedGraph> {
     let sources = sources(files);
     let input = request(checker, &sources, npm, emitted, deps, plans)?;
     // Always use a prebuilt executable, never invoke a nested build. Clear
@@ -265,30 +293,51 @@ pub fn cross_check(
         expect_row(&mut reader, &trailer, &format!("trailer after edge {count}"))?;
         let ranks = crate::module_components::read_ranks(&mut reader, deps)?;
         check_orders(&mut reader, plans)?;
+        let exposed = read_exposed(&mut reader, deps, &ranks, plans)?;
         if !reader.fill_buf()?.is_empty() {
             return Err(Error::other(format!("unexpected output after {count} edges")));
         }
-        Ok(ranks)
+        Ok(CheckedGraph { ranks, exposed })
     });
     if checked.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
     let sent = writer.join().map_err(|_| Error::other("input writer failed"))?;
-    let ranks = checked?;
+    let graph = checked?;
     if !status.success() {
         return Err(Error::other(format!("helper failed ({status})")));
     }
     sent?;
     eprintln!("tsn: module graph cross-check passed (files={}, edges={count})", sources.len());
-    eprintln!("tsn: verified module components (modules={})", ranks.len());
+    eprintln!("tsn: verified module components (modules={})", graph.ranks.len());
     eprintln!("tsn: verified module evaluation order (plans={})", plans.len());
-    Ok(ranks)
+    eprintln!("tsn: verified early module reads (exposed={})", graph.exposed.iter().filter(|&&b| b).count());
+    Ok(graph)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposure_includes_siblings_and_unions_separate_walks() {
+        // 0 visits 1 then 2. A callback from 1 through 0 can read 2.
+        // 3 was skipped at startup and exposed only on the lazy walk.
+        let deps = [vec![1, 2], vec![0], vec![], vec![0, 3], vec![]];
+        let ranks = crate::module_components::native_ranks(&deps);
+        let plans = [
+            Plan { roots: vec![0], skip_startup: false, order: vec![1, 2, 0] },
+            Plan { roots: vec![3], skip_startup: true, order: vec![3] },
+        ];
+        let read = |s: &str| read_exposed(&mut s.as_bytes(), &deps, &ranks, &plans);
+        assert_eq!(read("TSN-EXPOSED/1 11110\n").unwrap(), [true, true, true, true, false]);
+        for bad in ["11110", "1111\n", "111100\n", "11110\r\n", "11010\n", "11100\n", "11111\n", "1111x\n"] {
+            assert!(read(&format!("TSN-EXPOSED/1 {bad}")).is_err());
+        }
+        assert!(read("TSN-EXPOSED/2 11110\n").is_err());
+        assert!(read_exposed(&mut &b"TSN-EXPOSED/1 \n"[..], &[], &[], &[]).unwrap().is_empty());
+    }
 
     #[test]
     fn orders_require_exact_ids_and_one_line_per_plan_even_when_empty() {

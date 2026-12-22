@@ -390,23 +390,29 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
             return Err(format!("{}{pos}", crate::diag::check::DECORATOR));
         }
     }
-    // A checked build consumes the self-hosted partition directly. The
-    // ordinary compiler needs no helper and uses its existing Tarjan pass.
-    let ranks = match checked {
-        Some(result) => result.map_err(|e| format!("module graph cross-check: {e}"))?,
-        None => crate::module_components::native_ranks(&edges),
-    };
+    // Checked builds use the helper's verified partition and exposure set.
+    // Standalone builds use Tarjan and the spans of its components.
     let mut cyclic = rustc_hash::FxHashSet::default();
-    let mut mark = |plan: &[P<SourceFile>]| {
-        let indices: Vec<_> = plan.iter().map(|f| ids[f] as usize).collect();
-        crate::module_components::mark_exposed(&edges, &ranks, &indices, |i| {
-            cyclic.insert(vertices[i].file_name().to_string());
-        });
+    let ranks = if let Some(result) = checked {
+        let graph = result.map_err(|e| format!("module graph cross-check: {e}"))?;
+        for (file, exposed) in vertices.iter().zip(graph.exposed) {
+            if exposed { cyclic.insert(file.file_name().to_string()); }
+        }
+        graph.ranks
+    } else {
+        let ranks = crate::module_components::native_ranks(&edges);
+        let mut mark = |plan: &[P<SourceFile>]| {
+            let indices: Vec<_> = plan.iter().map(|f| ids[f] as usize).collect();
+            crate::module_components::mark_exposed(&edges, &ranks, &indices, |i| {
+                cyclic.insert(vertices[i].file_name().to_string());
+            });
+        };
+        mark(&order);
+        for (_, d) in loads() {
+            if let npm::Dyn::Module { eval, .. } = d { mark(eval); }
+        }
+        ranks
     };
-    mark(&order);
-    for (_, d) in loads() {
-        if let npm::Dyn::Module { eval, .. } = d { mark(eval); }
-    }
     let mut sizes = vec![0; ranks.len()];
     for &rank in &ranks { sizes[rank] += 1; }
     // A require can observe a singleton before its own body starts.

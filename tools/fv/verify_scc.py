@@ -159,6 +159,40 @@ def spans():
           ordered(v, x), ordered(x, v), ordered(v, y), expect=z.sat)
 
 
+def exposure():
+    # A bit in the union of closed edge intervals is also in the union
+    # of SCC intervals. Self-edges contribute the same bit on both sides.
+    pos = z.Function("postorder", V, I)
+    k, cut = z.Ints("position cut")
+    a, b = z.Consts("a b", V)
+
+    def covers(a, b):
+        return z.And(pos(a) <= k, k <= pos(b))
+
+    dfs = z.Implies(z.And(edge(x, y), pos(x) < pos(y)), walk(y, q, x))
+    check("edge interval implies component interval",
+          edge(x, y), covers(x, y), x != y, pos(x) != pos(y), dfs,
+          unsplit(x, step(y, nil), y, q), z.Not(z.And(another(x, y), covers(x, y))))
+
+    # For the converse use an arbitrary cut, independent of the endpoint
+    # of the path. This includes positions strictly inside the interval.
+    def crosses(a, b, j):
+        return z.And(edge(a, b), pos(a) < j, j <= pos(b))
+
+    def bridge(x, p, j):
+        return z.Implies(z.And(walk(x, p, y), pos(x) < j, j <= pos(y)),
+                         z.Exists([a, b], crosses(a, b, j)))
+
+    induction("walk crosses arbitrary cut", lambda x, p: bridge(x, p, cut))
+    # At the left endpoint cross the cut immediately AFTER it. Otherwise
+    # cross the cut immediately BEFORE k. Positions are integers.
+    j = z.If(pos(x) == k, k + 1, k)
+    check("component interval implies edge interval",
+          another(x, y), pos(x) < pos(y), covers(x, y),
+          joined(x, y), bridge(x, via(x, y), j),
+          z.Not(z.Exists([a, b], z.And(edge(a, b), covers(a, b)))))
+
+
 def controls():
     # Exact two-vertex graphs x,y without self edges. Between distinct
     # vertices reachability is just the direct edge. Choose x as the
@@ -180,5 +214,6 @@ if __name__ == "__main__":
     components()
     cycles()
     spans()
+    exposure()
     controls()
     print("SCC_PROOF_OK")

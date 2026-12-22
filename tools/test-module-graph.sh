@@ -44,6 +44,7 @@ compare_graph() {
     mv "$work/request.json" "$dir/"
     grep -E '^tsn: verified module components \(modules=[1-9][0-9]*\)$' "$dir/build.log"
     grep -E '^tsn: verified module evaluation order \(plans=[1-9][0-9]*\)$' "$dir/build.log"
+    grep -E '^tsn: verified early module reads \(exposed=[0-9]+\)$' "$dir/build.log"
     count=$(wc -l < "$dir/rust.ndjson")
     grep -F ", edges=$((count)))" "$dir/build.log"
     python3 - "$dir" "$target" <<'PY'
@@ -256,10 +257,14 @@ plans = data["plans"]
 assert plans and not plans[0]["skipStartup"]
 assert all(set(p) == {"roots", "skipStartup"} for p in plans)
 rank = next(i for i, row in enumerate(rows) if row.startswith(b"TSN-SCC/1"))
-answers = rows[rank + 1:]
+answers = rows[rank + 1:-1]
 assert len(answers) == len(plans)
 assert all(row.split()[0] == b"TSN-ORDER/1" for row in answers)
 orders = [list(map(int, row.split()[1:])) for row in answers]
+prefix = b"TSN-EXPOSED/1 "
+assert rows[-1].startswith(prefix)
+bits = rows[-1][len(prefix):]
+assert len(bits) == len(data["deps"]) and not set(bits) - set(b"01")
 if mode == "destination":
     for i, row in enumerate(rows[:rank - 1]):
         edge = json.loads(row)
@@ -282,6 +287,14 @@ elif mode in ("merge", "reverse"):
     rows[rank] = ("TSN-SCC/1 " + " ".join(map(str, bad))).encode()
 elif mode == "missing-order":
     del rows[rank + 1:]
+elif mode == "missing-exposure":
+    rows.pop()
+elif mode == "extra-bit":
+    rows[-1] += b"0"
+elif mode in ("add-bit", "clear-bit"):
+    old, new = (b"0", b"1") if mode == "add-bit" else (b"1", b"0")
+    assert old in bits
+    rows[-1] = prefix + bits.replace(old, new, 1)
 elif mode in ("startup", "lazy"):
     # Keep every edge, rank and vertex set intact. Swap just the two
     # sibling dependencies of the chosen root in the returned postorder.
@@ -313,7 +326,7 @@ for row in rows:
 sys.exit(9 if mode == "nonzero" else 0)
 PY
 chmod +x "$work/fault"
-for mode in destination truncated missing-ranks missing-order merge reverse extra empty nonzero missing; do
+for mode in destination truncated missing-ranks missing-order missing-exposure extra-bit add-bit merge reverse extra empty nonzero missing; do
     echo "$mode" > "$work/mode"
     helper="$work/fault"
     if [[ "$mode" == missing ]]; then helper="$work/missing"; fi
@@ -328,6 +341,8 @@ for mode in destination truncated missing-ranks missing-order merge reverse extr
         destination) grep -E 'edge [0-9]+ .*main.ts":[0-9]+\.\.[0-9]+ \(import, Rust checker\), field destination' "$work/log" ;;
         missing-ranks|merge|reverse) grep 'invalid module component certificate' "$work/log" ;;
         missing-order) grep 'missing evaluation plan 1' "$work/log" ;;
+        missing-exposure|extra-bit) grep 'invalid module exposure certificate' "$work/log" ;;
+        add-bit) grep 'module exposure mismatch at vertex' "$work/log" ;;
         truncated) grep 'trailer' "$work/log" ;;
         extra) grep 'unexpected output' "$work/log" ;;
         empty) grep 'missing edge 1 ' "$work/log" ;;
@@ -445,6 +460,16 @@ for kind in var effect leaf; do
         echo "PASS early read $entry $kind"
     done
 done
+
+# A valid order and valid ranks must not excuse a missing early-read guard.
+echo clear-bit > "$work/mode"
+if TSN_MODULE_GRAPH_CHECK="$work/fault" TSN_OUT="$work/rejected.c" "$stage0" build "$work/early/lazy.ts" >"$work/log" 2>&1; then
+    echo "accepted a removed early-read guard" >&2
+    exit 1
+fi
+test ! -e "$work/rejected.c"
+grep 'module exposure mismatch at vertex' "$work/log"
+echo "PASS rejected a removed early-read guard"
 
 # Read through a hoisted function, a default export and destructuring.
 source=tests/v2/v2_mod_08_early_reads/main.ts
