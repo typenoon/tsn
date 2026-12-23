@@ -65,28 +65,54 @@ export interface GraphFile {
   path: string;
   sites: GraphSite[];
   esmSyntax: boolean;
+  // Live decorator emit only. Imports name the original checker's TS files,
+  // not the JS files that the runtime resolver must select.
+  emit?: { source: string; format: "esm" | "cjs" | null; imports: [string, string][] };
 }
 
 export function resolveEdges(files: GraphFile[], fs: Fs, nodeLib: string): ModuleEdge[] {
-  const resolver = new Cached(fs);
   const paths: string[] = [];
   const byPath = new Map<string, number>();
   const byRealPath = new Map<string, number>();
+  const outputs = new Map<string, string>();
   const edges: ModuleEdge[] = [];
   for (let file = 0; file < files.length; file++) {
     const path = files[file].path;
+    const emit = files[file].emit;
+    if (emit !== undefined) outputs.set(emit.source, path);
     paths.push(path);
     byPath.set(path, file);
     const real = fs.real(path);
     if (!byRealPath.has(real)) byRealPath.set(real, file);
   }
 
+  // The runtime filesystem sees virtual files at their exact emitted paths.
+  // Package metadata, directories and symlink handling stay on the base FS.
+  const resolver = new Cached(outputs.size === 0 ? fs : {
+    isFile(path: string) {
+      const index = byPath.get(path);
+      return (index !== undefined && files[index].emit !== undefined) || fs.isFile(path);
+    },
+    isDir: path => fs.isDir(path),
+    read: path => fs.read(path),
+    real: path => fs.real(path),
+  });
+
   for (let file = 0; file < paths.length; file++) {
     const from = paths[file];
     const sites = files[file].sites;
+    const emit = files[file].emit;
+    const local = new Map<string, string>();
+    if (emit !== undefined) {
+      for (const pair of emit.imports) {
+        const spec = pair[0];
+        const path = outputs.get(pair[1]);
+        if (path !== undefined && !spec.startsWith("#") && builtinName(spec) === undefined) local.set(spec, path);
+      }
+    }
     // The frontend includes only supported, unshadowed .cts require calls.
     const allowRequire = from.endsWith(".cts") ||
-      (isJsName(from) && format(fs, from, () => files[file].esmSyntax) === "cjs");
+      (isJsName(from) && fileFormat(from, file) === "cjs");
     const imports = new Map<string, Target>();
     const requires = new Map<string, Target>();
     const subpaths = new Map<string, Target>();
@@ -96,6 +122,11 @@ export function resolveEdges(files: GraphFile[], fs: Fs, nodeLib: string): Modul
     for (const site of sites) {
       const targets = site.loader === "require" ? requires : site.probeSubpath ? subpaths : imports;
       if (targets.has(site.text)) continue;
+      const output = local.get(site.text);
+      if (output !== undefined) {
+        targets.set(site.text, npmTarget(from, site, output));
+        continue;
+      }
       const resolution = resolveSite(resolver, from, site, paths[site.target]);
       if (resolution === undefined) continue;
       targets.set(site.text, resolution.ok ? npmTarget(from, site, resolution.path) : unresolved);
@@ -126,6 +157,12 @@ export function resolveEdges(files: GraphFile[], fs: Fs, nodeLib: string): Modul
   }
   return edges;
 
+  function fileFormat(path: string, file: number) {
+    const mode = files[file].emit?.format;
+    if (mode != null && path === paths[file] && path.endsWith(".js")) return mode;
+    return format(fs, path, () => files[file].esmSyntax);
+  }
+
   function npmTarget(from: string, site: GraphSite, path: string): Target {
     const imports = site.loader === "import";
     // A JSON-looking request can resolve to code via an extension or directory.
@@ -137,7 +174,7 @@ export function resolveEdges(files: GraphFile[], fs: Fs, nodeLib: string): Modul
     const file = byPath.get(path) ?? byRealPath.get(path);
     if (file === undefined) return unresolved;
     if (isTsName(path)) return ["esm", paths[file]];
-    const kind = format(fs, path, () => files[file].esmSyntax);
+    const kind = fileFormat(path, file);
     return kind === "esm" || kind === "cjs" ? [kind, paths[file]] : unresolved;
   }
 }

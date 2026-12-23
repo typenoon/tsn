@@ -6,20 +6,13 @@ use tsrs_ast::{Kind, Node, OuterExpressionKinds, SourceFile, is_type_only_import
 use tsrs_checker::Checker;
 use tsrs_core::P;
 
-pub const DECORATOR: &str = "TypeScript decorators are not supported without lowering. Compile standard decorators to JavaScript first.";
+// The final runtime graph enforces this after decorator transforms. A
+// type-only source can contain decorator syntax without emitting a body.
+pub const DECORATOR: &str = "Decorator syntax reached code generation without lowering. Compile decorated JavaScript or dependency sources with TypeScript first.";
 
 pub fn unsupported_syntax(c: &mut Checker, f: P<SourceFile>, rep: &mut Report) {
-    visit(c, f, rep, false)
-}
-
-pub fn after_legacy(c: &mut Checker, f: P<SourceFile>, rep: &mut Report) {
-    visit(c, f, rep, true)
-}
-
-fn visit(c: &mut Checker, f: P<SourceFile>, rep: &mut Report, legacy: bool) {
-    fn walk(c: &mut Checker, f: P<SourceFile>, n: P<Node>, rep: &mut Report, legacy: bool) {
+    fn walk(c: &mut Checker, f: P<SourceFile>, n: P<Node>, rep: &mut Report) {
         let diagnostic = match n.kind() {
-            Kind::Decorator if !legacy => Some(("TSN2002", DECORATOR)),
             Kind::NewExpression if is_worker(c, n.as_new_expression().expression) => {
                 Some(("TSN2042", "Constructing a Worker from node:worker_threads is not supported yet."))
             }
@@ -31,12 +24,12 @@ fn visit(c: &mut Checker, f: P<SourceFile>, rep: &mut Report, legacy: bool) {
             rep.push(Diag::at(code, message.into(), f.file_name(), f.text(), start, end));
         }
         n.for_each_child(&mut |ch| {
-            walk(c, f, ch, rep, legacy);
+            walk(c, f, ch, rep);
             false
         });
     }
 
-    walk(c, f, f.as_node(), rep, legacy);
+    walk(c, f, f.as_node(), rep);
 }
 
 fn is_worker(c: &mut Checker, expr: P<Node>) -> bool {

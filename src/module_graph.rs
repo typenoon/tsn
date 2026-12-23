@@ -168,7 +168,25 @@ fn request(checker: &mut Checker, sources: &[P<SourceFile>], npm: &npm::Modules,
         let esm = npm::has_esm_syntax(file);
         let runtime = emitted.contains(&file);
         let decorated = crate::decorators::first(file).is_some();
-        write!(out, r#"{{"path":{path},"esmSyntax":{esm},"runtime":{runtime},"decorated":{decorated},"sites":["#)?;
+        write!(out, r#"{{"path":{path},"esmSyntax":{esm},"runtime":{runtime},"decorated":{decorated},"#)?;
+        // Give the helper the emit inputs. It reconstructs the mapping
+        // between the original checker sites and the virtual JS files.
+        if let Some(source) = crate::decorators::source(file.file_name()) {
+            let format = match source.format {
+                Some(resolve::Format::Esm) => r#""esm""#,
+                Some(resolve::Format::Cjs) => r#""cjs""#,
+                _ => "null",
+            };
+            write!(out, r#""emit":{{"source":{},"format":{format},"imports":["#, quote(&source.path))?;
+            let mut imports: Vec<_> = source.imports.iter().collect();
+            imports.sort_unstable();
+            for (j, (spec, target)) in imports.into_iter().enumerate() {
+                if j != 0 { out.push(b','); }
+                write!(out, "[{},{}]", quote(spec), quote(target))?;
+            }
+            out.extend_from_slice(b"]},");
+        }
+        out.extend_from_slice(br#""sites":["#);
         for (j, (spec, loader, kind)) in snapshot::literal_sites(checker, file).enumerate() {
             if j != 0 {
                 out.push(b',');

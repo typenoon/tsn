@@ -51,7 +51,7 @@ def fixture(root, case):
         first, changed = 'A', 'B'
     else:
         main.write_text("""let calls = 0;
-function mark(...args: unknown[]): void { calls++; }
+function mark(...args: unknown[]): void { calls += args.length; }
 @mark
 class Service {}
 console.log("decorator", calls);
@@ -76,7 +76,7 @@ console.log("decorator", calls);
             else:
                 (root / 'base').rmdir()
                 write(root / 'base', {'compilerOptions': {'experimentalDecorators': False}})
-        first, changed = 'decorator 1', 'TSN2002'
+        first, changed = 'decorator 1', 'decorator 2'
     write(root / 'tsconfig.json', {'extends': extends, 'files': ['main.ts'], 'compilerOptions': options})
     return select, first, changed
 
@@ -103,11 +103,9 @@ def check(driver, backend, root, case):
         hits = sum(line.startswith('tsn: up to date (') for line in text.splitlines())
         fresh = hits == 0 and links == [f'tsn: linking ({linker} backend)']
         hit = hits == 1 and not links
-        if proc.returncode == 1 and 'TSN2002' in text and not hits and not links and not output.exists():
-            return 'fresh', 'TSN2002'
         if proc.returncode == 0 and 'TSN2002' not in text and output.is_file() and (fresh or hit):
             run = subprocess.run([output], cwd=project, env=env, capture_output=True, timeout=30)
-            if run.returncode == 0 and run.stdout in (b'A\n', b'B\n', b'decorator 1\n'):
+            if run.returncode == 0 and run.stdout in (b'A\n', b'B\n', b'decorator 1\n', b'decorator 2\n'):
                 return 'fresh' if fresh else 'hit', run.stdout.decode().rstrip('\n')
             text += f'program exited {run.returncode}, stdout={run.stdout!r} stderr={run.stderr!r}\n'
         raise SystemExit(f'{case} build exited {proc.returncode}, output exists={output.exists()}\n{text}')

@@ -357,7 +357,7 @@ fn main_inner() {
     let mut check_js = config.compiler_options().is_some_and(|o| o.check_js.is_true());
     let mut config0 = with_package_js(config.with_file_names(roots.clone()));
     let mut program = load_with(if check_js { config } else { config0.with_file_names(roots.clone()) }, &fs);
-    let fs = if decorators::needed(program) {
+    let fs = if let Some(selected) = decorators::inputs(program, &roots) {
         // A temporary entry config must not make the cache directory the
         // implicit source root. Preserve any explicit rootDir in the project.
         if program.options().root_dir.is_empty()
@@ -370,18 +370,17 @@ fn main_inner() {
             original.parsed_config.compiler_options = Some(P::new(opts));
             program = load_with(original, &fs);
         }
-        let output = decorators::lower(program, &config0, host.fs.as_ref(), check, |cfg| load_with(cfg, &fs)).unwrap_or_else(|mut report| {
+        let output = decorators::lower(program, &config0, host.fs.as_ref(), selected, &mut original_deps, check, |cfg| load_with(cfg, &fs)).unwrap_or_else(|mut report| {
             driver::write_depfile(program.source_files().iter().map(|f| f.file_name().to_owned()).chain(original_deps.iter().cloned()));
             telemetry::write_child_meta("type_err", &report.codes(), None);
             report.finish(&dopts);
             std::process::exit(1)
         });
-        original_deps.extend(output.deps);
         config0 = with_package_js(output.config);
         roots = config0.file_names().to_vec();
         check_js = false;
         program = load_with(config0.with_file_names(roots.clone()), &output.fs);
-        prof::mark("legacy decorators");
+        prof::mark("decorators");
         output.fs
     } else {
         fs

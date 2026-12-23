@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Rust run --watch across config-only changes, with caching enabled."""
+"""Check cached run --watch across config changes and JS sibling conflicts."""
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ def check(target):
         project = root / "project"
         (project / "src").mkdir(parents=True)
         (project / "src/main.ts").write_text("""let calls = 0;
-function mark(...args: unknown[]): void { calls++; }
+function mark(...args: unknown[]): void { calls += args.length; }
 @mark
 class Service {}
 console.log("WATCH_DECORATOR", calls);
@@ -26,6 +26,8 @@ console.log("WATCH_DECORATOR", calls);
             config = {"compilerOptions": {"module": "commonjs", "target": "es2021",
                       "strict": True, "noEmit": True, "experimentalDecorators": legacy},
                       "files": ["src/main.ts"]}
+            if legacy is None:
+                config["compilerOptions"].update(target="invalid", experimentalDecorators=False)
             pending = root / "pending.json"
             pending.write_text(json.dumps(config) + "\n")
             pending.replace(project / "tsconfig.json")
@@ -56,37 +58,53 @@ console.log("WATCH_DECORATOR", calls);
             log.append(line)
             return line
 
+        def observe(stage, calls=None, error=None):
+            changed = stage == "initial"
+            ran = diagnosed = False
+            deadline = time.monotonic() + 60
+            while True:
+                line = line_until(deadline)
+                if line is None:
+                    raise AssertionError(f"timeout during {stage}")
+                if line == "[tsn] change detected; rebuilding":
+                    changed = True
+                if line.startswith("WATCH_DECORATOR"):
+                    if not changed or error or ran or line != f"WATCH_DECORATOR {calls}":
+                        raise AssertionError("unexpected binary execution or decorator count")
+                    ran = True
+                if "TS6046" in line or "TSN2002" in line:
+                    if not changed or not error or error not in line:
+                        raise AssertionError("unexpected rejection")
+                    diagnosed = True
+                if line.startswith("[tsn] exited with ") or line.startswith("[tsn] build failed"):
+                    expected = "build failed" if error else "exited with code 0"
+                    if (line != f"[tsn] {expected}; waiting for changes"
+                            or ran != (calls is not None) or diagnosed != (error is not None)):
+                        raise AssertionError(f"wrong outcome during {stage}")
+                    break
+            # The failure notice precedes the driver's watch snapshot.
+            if error and line_until(time.monotonic() + 0.6) is not None:
+                raise AssertionError("unexpected activity after rejection")
+
         try:
-            for step, legacy in enumerate((True, False, True)):
-                if step:
-                    configure(legacy)
-                changed = step == 0
-                ran = diagnosed = False
-                deadline = time.monotonic() + 60
-                while True:
-                    line = line_until(deadline)
-                    if line is None:
-                        raise AssertionError(f"timeout at step {step}, legacy={legacy}")
-                    if line == "[tsn] change detected; rebuilding":
-                        changed = True
-                    if line.startswith("WATCH_DECORATOR"):
-                        if not changed or not legacy or ran or line != "WATCH_DECORATOR 1":
-                            raise AssertionError("unexpected binary execution or decorator count")
-                        ran = True
-                    if "TSN2002" in line:
-                        if not changed or legacy:
-                            raise AssertionError("unexpected rejection")
-                        diagnosed = True
-                    if line.startswith("[tsn] exited with ") or line.startswith("[tsn] build failed"):
-                        expected = "exited with code 0" if legacy else "build failed"
-                        if (line != f"[tsn] {expected}; waiting for changes"
-                                or ran != legacy or diagnosed == legacy):
-                            raise AssertionError(f"wrong outcome at step {step}")
-                        break
-                # The failure notice precedes the driver's watch snapshot.
-                # Allow two polling periods before restoring the configuration.
-                if not legacy and line_until(time.monotonic() + 0.6) is not None:
-                    raise AssertionError("unexpected activity after rejection")
+            observe("initial", calls=1)
+            configure(False)
+            observe("standard", calls=2)
+
+            # Only the sibling changes. The failed build must keep watching it.
+            sibling = project / "src/main.js"
+            sentinel = 'throw new Error("conflicting sibling");\n'
+            sibling.write_text(sentinel)
+            observe("conflicting sibling", error="TSN2002")
+            if sibling.read_text() != sentinel:
+                raise AssertionError("overwrote the JS sibling")
+            sibling.unlink()
+            observe("removed sibling", calls=2)
+
+            configure(None)
+            observe("invalid config", error="TS6046")
+            configure(True)
+            observe("restored legacy", calls=1)
         except Exception:
             print(f"watch {target}\n" + "\n".join(log), flush=True)
             raise
@@ -97,7 +115,7 @@ console.log("WATCH_DECORATOR", calls);
                 pass
             proc.wait(timeout=5)
             proc.stdout.close()
-        print(f"PASS watch {target} with cache enabled, legacy -> TSN2002 -> legacy", flush=True)
+        print(f"PASS watch {target} with cache enabled, legacy -> standard -> TSN2002 -> standard -> invalid config -> legacy", flush=True)
 
 
 if __name__ == "__main__":

@@ -22,8 +22,8 @@ const absent = "!absent:";
 const directory = "!dir:";
 
 // LOAD_AS_FILE can resolve a suffixed symlink to JSON.
-function jsonCandidate(name: string): boolean {
-  return name.endsWith(".json") || name.endsWith(".json.js") || name.endsWith(".json.node");
+function pathSensitive(name: string): boolean {
+  return name.endsWith(".json") || name.endsWith(".json.node") || name.endsWith(".js") || name.endsWith(".mjs") || name.endsWith(".cjs");
 }
 
 function stamp(path: string): string {
@@ -38,7 +38,7 @@ function stamp(path: string): string {
 export function snapshot(files: string[]): string {
   return JSON.stringify(files.map(file => {
     const time = stamp(file);
-    if (!time || file.startsWith(absent) || file.startsWith(directory) || !jsonCandidate(file)) return time;
+    if (!time || file.startsWith(absent) || file.startsWith(directory) || !pathSensitive(file)) return time;
     try { return [time, realpathSync(file)]; } catch { return ""; }
   }));
 }
@@ -99,8 +99,8 @@ function fingerprint(key: string, deps: string[], project: string[]): string {
       if (!stamp(file)) throw new Error("Config lookup directory changed");
     } else {
       hash.update(readFileSync(file));
-      // JSON identity follows the resolved path, even if the bytes are unchanged (src/driver.rs).
-      if (jsonCandidate(file)) {
+      // JSON identity and decorator sibling checks depend on the resolved path (src/driver.rs).
+      if (pathSensitive(file)) {
         const target = realpathSync(file);
         if (target !== file) hash.update(JSON.stringify(["json-realpath", target]));
       }

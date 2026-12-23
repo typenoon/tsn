@@ -53,6 +53,18 @@ done
   ./app >result
   diff -u expected result
   cmp service.ts service.js
+  # Retarget the path without changing size, contents or modification time.
+  mv service.js saved.js
+  ln -s saved.js service.js
+  if "$compiler" build --backend forge --cc-flag -ffp-contract=off main.ts -o app >error 2>&1; then
+    echo 'cached build missed the conflicting service.js symlink' >&2
+    exit 1
+  fi
+  grep -q TSN2002 error && grep -q service.js error || { cat error; exit 1; }
+  test -L service.js
+  rm service.js
+  mv saved.js service.js
+  echo 'PASS identical JavaScript replaced by a symlink'
   echo 'export const value = "different";' >service.js
   if "$compiler" build --backend forge --cc-flag -ffp-contract=off main.ts -o app >error 2>&1; then
     echo 'expected TSN2002 in service.js' >&2

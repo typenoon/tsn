@@ -111,6 +111,7 @@ jobs:
           python3 -B compiler/ts/tests/resolve-diff.py --tsn "$STAGE0"
           bash tools/test-snapshot.sh
           bash tools/test-module-graph.sh
+          TSN="$STAGE0" bash tools/test-standard-decorators.sh
           python3 -B tools/test-decorator-guard.py
           python3 -B tools/test-decorator-watch.py
           bash tools/bootstrap-stage1.sh --graph

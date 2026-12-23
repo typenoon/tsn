@@ -420,8 +420,9 @@ fn directory_dep(dep: &Path) -> Option<&Path> {
 
 // LOAD_AS_FILE can find a symlink with an appended extension. The target's
 // extension decides the loader, and its real path determines JSON identity.
-fn json_candidate(name: &str) -> bool {
-    name.ends_with(".json") || name.ends_with(".json.js") || name.ends_with(".json.node")
+// An identical JS sibling can become a conflicting symlink after decorator emit.
+fn path_sensitive(name: &str) -> bool {
+    name.ends_with(".json") || name.ends_with(".json.node") || crate::npm::is_js_name(name)
 }
 
 /// The fingerprint of a program: version + options + the content of every dependency (None if a dependency is gone).
@@ -442,9 +443,9 @@ fn fingerprint(version: &str, options: &str, deps: &[PathBuf]) -> Option<String>
         let text = std::fs::read(d).ok()?;
         let name = d.to_string_lossy();
         h.field(name.as_bytes()).field(hash_bytes(&text).as_bytes());
-        // Equal JSON bytes can denote distinct objects after a link is retargeted.
+        // Equal bytes can name different modules after a link is retargeted.
         // Match compiler/ts/cache.ts, including symlinks in parent directories.
-        if json_candidate(&name) {
+        if path_sensitive(&name) {
             let target = d.canonicalize().ok()?;
             if target != *d {
                 h.field(b"json-realpath").field(target.as_os_str().as_encoded_bytes());
@@ -938,7 +939,7 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-/// A JSON symlink can change identity without a size or mtime change.
+/// A symlink can change identity without a size or mtime change.
 fn snapshot(files: &[PathBuf]) -> Vec<Option<(u64, SystemTime, Option<PathBuf>)>> {
     files.iter().map(|f| {
         if let Some(path) = directory_dep(f) {
@@ -946,7 +947,7 @@ fn snapshot(files: &[PathBuf]) -> Vec<Option<(u64, SystemTime, Option<PathBuf>)>
         }
         let path = absent_file(f).unwrap_or(f);
         let m = std::fs::metadata(path).ok()?;
-        let target = if json_candidate(&path.to_string_lossy()) { path.canonicalize().ok() } else { None };
+        let target = if path_sensitive(&path.to_string_lossy()) { path.canonicalize().ok() } else { None };
         Some((m.len(), m.modified().ok()?, target))
     }).collect()
 }

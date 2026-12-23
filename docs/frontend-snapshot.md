@@ -105,6 +105,8 @@ The native helper uses the same TypeScript resolution code as the snapshot comma
 
 Rust supplies runtime membership and the presence of decorator nodes in the final tree. A declaration or type-only dependency can appear in the checker without running. The TypeScript helper applies `mayEmit` to each record before returning any edges. Rust separately inspects every module about to enter lowering, even if the helper is disabled or incorrectly allows the build. Either veto prevents emission. The policy check in `tools/fv/check_emit_policy.py` covers the Boolean decision and its composition over a list. It assumes correct frontend facts and does not prove discovery, transforms, or backend correctness.
 
+Each virtual JavaScript file created by decorator lowering also carries an optional `emit` record in the live request. Its `source` is the original TypeScript path, `format` is `esm`, `cjs` or null for normal format detection, and `imports` pairs each literal specifier with its original local checker target. The helper maps those sources to the emitted paths in this request, then resolves the remaining sites against the filesystem with the virtual outputs visible. This record leaves the binary snapshot format unchanged.
+
 ### Module initialization and early reads
 
 The second array, `deps`, describes the static dependencies of the modules selected for emission. Each row lists numeric indices into **this array**. These indices are independent of the paths and indices in `files`. Rust supplies the resolved adjacency, including built-in global providers. A dynamic import or a CommonJS load of an ES module starts its own evaluation plan. Its call site adds no static edge.
