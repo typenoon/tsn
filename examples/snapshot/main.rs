@@ -22,6 +22,12 @@ mod decorators {
     }
 }
 
+// Nor does it plan module evaluation. npm.rs only names this type.
+mod module_components {
+    #[derive(Clone)]
+    pub enum CycleEvent {}
+}
+
 struct Host {
     fs: Arc<dyn FS>,
     cwd: String,
