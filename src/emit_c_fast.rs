@@ -1862,6 +1862,56 @@ fn index_tails(p: &mut Plan, l: &Loop, fr: &emit_gc::Frame, strs: &Strings, sh: 
     tails
 }
 
+/// (remainder, header parameter, modulus) for sums that need at most one
+/// subtraction. The fast entry checks q in [0,d) and integral. A completed
+/// turn adds an integer in [0,d] and passes the remainder back to q. Thus
+/// 0 <= sum < 2d, with exact double arithmetic even for d = UINT32_MAX.
+/// Keep the original SSA results, including the sign of a zero dividend.
+fn reduced_sums(l: &Loop, arrs: &[Arr], sh: &FxHashSet<LVal>) -> Vec<(LVal, LVal, u32)> {
+    let mut proven = Vec::new();
+    if !l.defs.values().any(|op| matches!(op, LOp::F64Bin(BinOp::Mod, ..))) {
+        return proven;
+    }
+    let head = &l.f.blocks[l.h as usize];
+    let back: Vec<_> = l.set.iter().flat_map(|&b| succ(&l.f.blocks[b as usize].term))
+        .filter_map(|(t, args)| (t == l.h).then_some(args)).collect();
+    let Some(first) = back.first() else { return proven };
+    // Visit definitions in copy order so a later sum may use a previously
+    // proven remainder. Missed dependencies simply keep the original fmod.
+    for i in l.set.iter().flat_map(|&b| &l.f.blocks[b as usize].insts) {
+        let LOp::F64Bin(BinOp::Mod, sum, y) = i.op else { continue };
+        let Some(LOp::ConstF64(d)) = l.defs.get(&y) else { continue };
+        if !(1.0..=u32::MAX as f64).contains(d) || d.trunc() != *d { continue; }
+        let d = *d as u32;
+        let Some(LOp::F64Bin(BinOp::Add, a, b)) = l.defs.get(&sum) else { continue };
+        let Some(k) = first.iter().position(|&x| x == i.dst) else { continue };
+        let q = head.params[k];
+        if sh.contains(&q) || sh.contains(&i.dst) || back.iter().any(|args| args[k] != i.dst) {
+            continue;
+        }
+        let step = if *a == q { *b } else if *b == q { *a } else { continue };
+        let bounded = match l.defs.get(&step) {
+            Some(LOp::ConstF64(x)) => *x >= 0.0 && *x <= d as f64 && *x == x.trunc(),
+            Some(LOp::Opt(OOp::TaGet(obj, _, _, 1))) => {
+                // Use the entry-checked view kind, not the prediction. elem()
+                // leaves this copy before an out-of-bounds or generic read.
+                let kind = l.root(*obj).and_then(|r| arrs.iter().find(|a| a.root == r)).map(|a| a.ta);
+                match kind {
+                    Some(Ta::Kind(1 | 2)) => u8::MAX as u32 <= d,
+                    Some(Ta::Kind(4)) => u16::MAX as u32 <= d,
+                    Some(Ta::Kind(6)) => u32::MAX == d,
+                    _ => false,
+                }
+            }
+            _ => proven.iter().any(|&(v, _, m)| v == step && m - 1 <= d),
+        };
+        if bounded {
+            proven.push((i.dst, q, d));
+        }
+    }
+    proven
+}
+
 /// Try U8 and integer typed arrays, then an exact interval on a tagged
 /// array when proven, with the general copy last. Each miss tries the next.
 fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &switch::Switches, ints: Option<&Vec<Root>>, mode: CopyMode, entry: &str) {
@@ -2104,6 +2154,19 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
     // ---- the entry
     let o = &mut String::new();
     let _ = writeln!(o, "{entry}:;");
+    // Check once per entry, including re-entry after an ordinary turn.
+    // The next copy still has the unrestricted remainder and no new tests.
+    let reduced = if mode == CopyMode::Ints && !l.hoist_fields && l.inner.is_empty()
+        && !l.set.iter().any(|&b| sw.has(b))
+    {
+        reduced_sums(l, &arrs, &sh)
+    } else {
+        Vec::new()
+    };
+    for &(_, q, d) in &reduced {
+        let x = fr.v(q);
+        let _ = writeln!(o, "  if (__builtin_expect(!({x} >= 0.0 && {x} < {d}.0 && (double)(uint32_t){x} == {x}), 0)) goto {miss};");
+    }
     if let CopyMode::Interval(Interval { lo, hi, .. }) = mode {
         // Avoid setting up an empty search. The ordinary header still runs
         // with the original values, including any observable coercions.
@@ -2564,6 +2627,13 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
             if l.hoist_fields && let LOp::Opt(OOp::InstGet { .. }) = &i.op {
                 // Preserve the SSA value for the ordinary operation on a side exit.
                 let _ = writeln!(o, "  {} = {};", fr.v(i.dst), rx(&l.root(i.dst).unwrap()));
+                continue;
+            }
+            if let LOp::F64Bin(BinOp::Mod, x, y) = i.op
+                && reduced.iter().any(|&(dst, _, _)| dst == i.dst)
+            {
+                let (x, y) = (fr.v(x), fr.v(y));
+                let _ = writeln!(o, "  {}{} = {x} >= {y} ? {x} - {y} : {x};", exc::pos(f, i), fr.v(i.dst));
                 continue;
             }
             if cls(i, strs) == Cls::Plain {
@@ -3173,6 +3243,47 @@ mod tests {
             rest_local: false, inst_hint: 0, length: 2, ptys: vec![LTy::V, LTy::I64], rty: LTy::V,
             locals: vec![], shapes: vec![], mods: vec![], hint: None, rcon: None, gk: Default::default(), locs: vec![],
         }
+    }
+
+    #[test]
+    fn bounded_remainders_use_checked_loads_and_every_back_edge() {
+        use LTy::{Bool, F64, I64, V};
+        let mut f = field_loop(vec![], false);
+        f.tys = vec![V, I64, F64, F64, F64, F64, F64, F64, F64, F64, F64, Bool];
+        let inst = |dst, op| LInst { dst, op, exc: LExc::None, src: 0 };
+        f.blocks = vec![
+            LBlock { params: vec![], insts: vec![inst(0, LOp::Param(0)), inst(1, LOp::Param(1)), inst(2, LOp::ConstF64(0.0))],
+                term: LTerm::Jump(1, vec![2, 2]) },
+            LBlock { params: vec![3, 4], insts: vec![
+                inst(5, LOp::Opt(OOp::TaGet(0, 1, 1, 1))), inst(6, LOp::ConstF64(255.0)),
+                inst(7, LOp::F64Bin(BinOp::Add, 5, 3)), inst(8, LOp::F64Bin(BinOp::Mod, 7, 6)),
+                inst(9, LOp::F64Bin(BinOp::Add, 4, 8)), inst(10, LOp::F64Bin(BinOp::Mod, 9, 6)),
+                inst(11, LOp::F64Cmp(BinOp::Lt, 8, 10)),
+            ], term: LTerm::Branch(11, 1, vec![8, 10], 1, vec![8, 10]) },
+        ];
+        let emit = |f: &LFunc| plan(f, &emit_gc::frame(f), &Strings::default(), &switch::Switches::new(f)).text;
+        let code = emit(&f);
+        for x in ["v3", "v4"] {
+            let check = format!("{x} >= 0.0 && {x} < 255.0 && (double)(uint32_t){x} == {x}");
+            assert!(code.find(&check).unwrap() < code.find("f1i_1:;").unwrap());
+            assert_eq!(code.matches(&check).count(), 1);
+        }
+        assert!(code.contains("v8 = v7 >= v6 ? v7 - v6 : v7;"));
+        assert!(code.contains("v10 = v9 >= v6 ? v9 - v6 : v9;"));
+        assert!(code.contains("v8 = tsn2p_fmod(v7, v6);")); // general copy
+        for op in [LOp::ConstF64(254.0), LOp::ConstF64(255.5), LOp::ConstF64(-255.0), LOp::ConstF64(f64::INFINITY)] {
+            let mut bad = f.clone();
+            bad.blocks[1].insts[1].op = op;
+            assert!(!emit(&bad).contains(" ? v7 - v6"));
+        }
+        for ek in [0, 3, 4, 5, 6, 7, 8] {
+            let mut bad = f.clone();
+            bad.blocks[1].insts[0].op = LOp::Opt(OOp::TaGet(0, 1, ek, 1));
+            assert!(!emit(&bad).contains(" ? v7 - v6"));
+        }
+        f.blocks[1].term = LTerm::Branch(11, 1, vec![8, 10], 1, vec![7, 10]);
+        let bad = emit(&f);
+        assert!(!bad.contains(" ? v7 - v6") && !bad.contains(" ? v9 - v6"));
     }
 
     #[test]

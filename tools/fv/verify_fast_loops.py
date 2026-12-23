@@ -64,6 +64,43 @@ def guards():
     check("mutant signed bound", z.And(index, j < length) != spec, mutant=True)
 
 
+def reduced_sums():
+    # The entry compares a binary64 value with a positive uint32 modulus
+    # before truncation. Cover the whole envelope of possible initial values.
+    f = z.Float64()
+    x = z.FP("initial", f)
+    allowed = z.And(x >= 0.0, x < z.FPVal(2**32 - 1, f))
+    converted = z.fpToUBV(z.RTZ(), x, z.BitVecSort(32))
+    roundtrip = z.fpEQ(x, z.fpUnsignedToFP(z.RNE(), converted, f))
+    integral = z.fpEQ(x, z.fpRoundToIntegral(z.RTZ(), x))
+    check("remainder entry conversion", z.And(allowed, roundtrip != integral))
+
+    # Integer induction step. A quotient in {0, 1} and a remainder in [0,d)
+    # uniquely specify the Euclidean division of a nonnegative dividend.
+    q, step, d = z.Ints("accumulator step divisor")
+    bounds = z.And(1 <= d, d < 2**32, 0 <= q, q < d, 0 <= step, step <= d)
+    total = q + step
+    result = z.If(total >= d, total - d, total)
+    valid = z.And(0 <= total, total < 2**33, 0 <= result, result < d,
+                  z.Or(total == result, total == d + result))
+    check("one subtraction restores the bound", z.And(bounds, z.Not(valid)))
+
+    # The reduction selects the original dividend when it is below d.
+    # In particular, preserve -0. Equality with d must produce positive zero.
+    zero, den = z.FPs("zero den", f)
+    reduced = z.If(zero >= den, z.fpSub(z.RNE(), zero, den), zero)
+    check("remainder signed zeros", z.And(den >= 1.0, den < 2**32,
+          z.Or(z.And(z.fpIsZero(zero), reduced != zero),
+               z.And(z.fpEQ(zero, den), reduced != z.fpPlusZero(f)))))
+
+    check("mutant step exceeds divisor", z.And(1 <= d, d < 2**32,
+          0 <= q, q < d, step == d + 1, result >= d), mutant=True)
+    check("mutant unchecked remainder reset", z.And(1 <= d, d < 2**32,
+          q == d, 0 <= step, step <= d, result >= d), mutant=True)
+    check("mutant subtract only above divisor", z.And(bounds,
+          z.If(total > d, total - d, total) >= d), mutant=True)
+
+
 def checked_steps():
     # The first read can replace the small-range test, not the exact
     # shadow conversion in guards(). No bound on j before the read.
@@ -212,6 +249,7 @@ def nested():
 if __name__ == "__main__":
     print("Z3", z.get_version_string())
     guards()
+    reduced_sums()
     checked_steps()
     ranges()
     index_floor()
