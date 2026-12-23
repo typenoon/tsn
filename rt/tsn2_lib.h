@@ -954,8 +954,8 @@ TSN2_NATIVE(tsn2_array_from) {
       tsn2_arr_push1(src, tsn2_sv(tsn2_str_sub(s, i, i + w))); i += w;
     }
   } else if (tsn2_isobj(items) && (src = tsn2_coll_to_array(items, &ok), ok)) {
-  } else if (tsn2_isobj(items) && tsn2_iter_usable(items)) {  // a user iterable (tsn2_iter_lib.h): mapFn runs per step
-    return tsn2_arr_of_ctor(t, tsn2_array_from_iter(items, fn, ta), false);
+  } else if (tsn2_isobj(items) && (src = tsn2_array_from_iter(items, fn, ta)) != TSN2_HOLE) {
+    return tsn2_pend ? TSN2_UNDEF : tsn2_arr_of_ctor(t, src, false);
   } else if (tsn2_isobj(items) && tsn2_o(items)->hc->kind != TSN2_K_FUNC) {
     double len = tsn2_toint_d(tsn2_tonum(tsn2_getk(items, tsn2_k_length)));
     if (len < 0) len = 0;
