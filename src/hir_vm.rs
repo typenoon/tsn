@@ -2,8 +2,9 @@
 //! script, its parameter the global object of the context it runs in. A name that no declaration of the script gives is
 //! looked up as V8 does in a context: a property of that object (own or inherited), else the ECMAScript built-in of that
 //! name (the program's: tsn has one realm), else a ReferenceError. A store to such a name is a store to the context's
-//! property (strict code: it must exist). So `resolve` gives no declaration for such a name, and the free-name paths
-//! (hir.rs, hir_lib.rs, hir_names.rs) take the context's global object where they would take the program's.
+//! property (strict code: it must exist, there or as a built-in). A top-level function declaration of the script makes
+//! such a property too, so its name is looked up the same way. `resolve` gives no declaration for these names, and the
+//! free-name paths (hir.rs, hir_lib.rs, hir_names.rs) take the context's global object where they would take the program's.
 //! A script that the lowering refuses becomes a function that throws ERR_TSN_UNSUPPORTED when it runs: the program
 //! that holds the literal still builds.
 use super::*;
@@ -34,19 +35,25 @@ impl Lower<'_> {
         self.vm && n.kind() == Kind::FunctionExpression && self.vm_script(n).is_none()
     }
 
-    /// Identifier n of a script names no declaration of that script: the script function (its context's names).
+    /// Identifier n of a script names no declaration of that script, or a top-level function declaration of it (a property
+    /// of the context: src/vmscripts.rs): the script function (its context's names).
     pub(super) fn vm_free(&mut self, n: P<Node>) -> Option<P<Node>> {
         if !self.vm || n.kind() != Kind::Identifier {
             return None;
         }
         let f = self.vm_script(n)?;
+        // `let __tsn_fn0 = f`: the declared function itself, on its way to the context
+        if n.parent().is_some_and(|p| p.kind() == Kind::VariableDeclaration && p.name().is_some_and(|x| x != n && x.kind() == Kind::Identifier && x.text().starts_with(crate::vmscripts::FN_PREFIX))) {
+            return None;
+        }
         let (lo, hi) = (f.pos().source_offset().unwrap_or(0), f.end().source_offset().unwrap_or(0));
         let file = self.file;
         let inside = |d: P<Node>| {
             tsrs_ast::get_source_file_of_node(d) == Some(file) && d.pos().source_offset().is_some_and(|p| p >= lo) && d.end().source_offset().is_some_and(|p| p <= hi)
         };
+        let property = |d: P<Node>| d.kind() == Kind::FunctionDeclaration && d.parent().is_some_and(|b| b.kind() == Kind::Block && b.parent() == Some(f));
         match self.value_symbol(n) {
-            Some(sym) if sym.declarations().iter().any(|&d| inside(d)) => None,
+            Some(sym) if sym.declarations().iter().any(|&d| inside(d) && !property(d)) => None,
             _ => Some(f),
         }
     }
@@ -62,6 +69,11 @@ impl Lower<'_> {
             Some(f) => self.vm_ctx(f),
             None => e(EK::Global("globalThis".into())),
         }
+    }
+
+    /// Free name n of a script exists in every context: `globalThis` or a built-in (vm_fallback).
+    pub(super) fn vm_builtin(&self, n: P<Node>) -> bool {
+        self.vm_script(n).is_some() && (n.text() == "globalThis" || crate::vmscripts::is_builtin(n.text()))
     }
 
     /// The value of free name n where the context has no such property: `globalThis` is the context's global object, a

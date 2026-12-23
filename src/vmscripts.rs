@@ -11,8 +11,8 @@
 //! - its names that no declaration of the script gives are properties of the context (hir_vm.rs);
 //! - `this` outside its functions is the context;
 //! - a top-level `var` is a property of the context (`var a = 1, b` → `void (a = 1, b)`, the names defined first), a
-//!   top-level function declaration too (assigned when the script starts);
-//! - the completion value is the value of the last expression statement run outside its functions.
+//!   top-level function declaration too: assigned when the script starts, and its name reads and writes that property;
+//! - the completion value is the value of the last expression statement run outside its functions, a directive included.
 //!
 //! Not as in Node: top-level `let` / `const` / `class` stay the script's own (a later script of the same context does not
 //! see them); a function declared in a block is not also a property of the context. A script that uses what this
@@ -28,6 +28,9 @@ use crate::nodelib::VM_SCRIPTS_SPEC as SPEC;
 /// The name of the generated module's file, in the project's directory (no such file exists there: decorators.rs's way).
 pub const FILE_NAME: &str = ".tsn-vm-scripts.mjs";
 
+/// The variables of a compiled script that hold its top-level functions (a script that names `__tsn_…` is not compiled).
+pub const FN_PREFIX: &str = "__tsn_fn";
+
 /// Reserved words of strict code only: a sloppy script may name a variable so, the generated (strict) module may not.
 const STRICT_RESERVED: &[&str] = &["implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"];
 
@@ -35,13 +38,14 @@ const CALLEES: &[&str] =&["runInContext", "runInNewContext", "runInThisContext",
 
 /// The ECMAScript globals of a new V8 context that tsn has (lib/node/vm.ts installs them on a DONT_CONTEXTIFY global):
 /// a script's free name that the context object does not have reads the program's built-in of that name (hir_vm.rs).
-/// Sorted. lib/node/internal/vm_scripts.ts has the same names for code known only at run time.
+/// Sorted. lib/node/internal/vm_scripts.ts has the same names for code known only at run time, but for Intl, Atomics and
+/// WebAssembly: a script that names one of these brings its module into the program (`globals`), run-time code cannot.
 pub const BUILTINS: &[&str] = &[
-    "AggregateError", "Array", "ArrayBuffer", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "DataView", "Date", "Error",
+    "AggregateError", "Array", "ArrayBuffer", "Atomics", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "DataView", "Date", "Error",
     "EvalError", "FinalizationRegistry", "Float32Array", "Float64Array", "Function", "Infinity", "Int16Array", "Int32Array",
     "Int8Array", "Intl", "Iterator", "JSON", "Map", "Math", "NaN", "Number", "Object", "Promise", "Proxy", "RangeError",
     "ReferenceError", "Reflect", "RegExp", "Set", "SharedArrayBuffer", "String", "Symbol", "SyntaxError", "TypeError", "URIError", "Uint16Array",
-    "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "decodeURI", "decodeURIComponent",
+    "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "WebAssembly", "decodeURI", "decodeURIComponent",
     "encodeURI", "encodeURIComponent", "escape", "isFinite", "isNaN", "parseFloat", "parseInt", "undefined", "unescape",
 ];
 
@@ -49,15 +53,36 @@ pub fn is_builtin(name: &str) -> bool {
     BUILTINS.binary_search(&name).is_ok()
 }
 
-static FILE: OnceLock<String> = OnceLock::new();
+/// The text of a script, and whether it may run in the program's own context (runInThisContext).
+pub type Code = (String, bool);
+
+/// The generated module's path, and the texts of its scripts that may run in the program's own context.
+static FILE: OnceLock<(String, FxHashSet<String>)> = OnceLock::new();
 
 /// The generated module's path, once `generate` made one.
 pub fn file() -> Option<&'static str> {
-    FILE.get().map(String::as_str)
+    FILE.get().map(|f| f.0.as_str())
 }
 
 pub fn is_script_file(name: &str) -> bool {
-    FILE.get().is_some_and(|f| f == name)
+    file() == Some(name)
+}
+
+/// The globals of built-in modules (nodelib::GLOBALS) that the scripts of the generated module `file` read, so their
+/// modules must run before the program. In another context these are only the built-ins a script falls back to (Atomics,
+/// WebAssembly); a script that may run in the program's own context reads any of them (URL, Buffer, process).
+pub fn globals(c: &mut tsrs_checker::Checker, file: P<SourceFile>) -> Vec<&'static str> {
+    let mut used = Vec::new();
+    for s in file.as_node().statements() {
+        if s.kind() != Kind::ExpressionStatement {
+            continue; // the import of the registry
+        }
+        let Some(call) = s.expression().filter(|x| x.kind() == Kind::CallExpression) else { continue };
+        let &[code, run] = call.as_call_expression().arguments.nodes() else { continue };
+        let own = FILE.get().is_some_and(|f| f.1.contains(code.text()));
+        used.extend(crate::nodelib::globals_used(c, [run]).into_iter().filter(|g| own || is_builtin(g)));
+    }
+    used
 }
 
 fn walk(n: P<Node>, f: &mut dyn FnMut(P<Node>)) {
@@ -68,9 +93,9 @@ fn walk(n: P<Node>, f: &mut dyn FnMut(P<Node>)) {
     });
 }
 
-/// The texts of the string literals the files pass as node:vm code (sorted, each once).
-pub fn literals(files: &[P<SourceFile>]) -> Vec<String> {
-    let mut out = Vec::new();
+/// The string literals the files pass as node:vm code (sorted, each text once).
+pub fn literals(files: &[P<SourceFile>]) -> Vec<Code> {
+    let mut out = std::collections::BTreeMap::new();
     for &sf in files {
         if crate::nodelib::is_lib_file(sf) || !CALLEES.iter().any(|c| sf.text().contains(c)) {
             continue;
@@ -98,13 +123,12 @@ pub fn literals(files: &[P<SourceFile>]) -> Vec<String> {
             if let Some(&a) = args.first()
                 && matches!(a.kind(), Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral)
             {
-                out.push(a.text().to_string());
+                // (a Script runs in any context)
+                *out.entry(a.text().to_string()).or_insert(false) |= !matches!(name.text(), "runInContext" | "runInNewContext");
             }
         });
     }
-    out.sort();
-    out.dedup();
-    out
+    out.into_iter().collect()
 }
 
 pub fn parse(name: &str, text: &str) -> P<SourceFile> {
@@ -297,6 +321,8 @@ fn script(code: &str) -> Option<String> {
     // the directive prologue stays first in the function (a "use strict" there makes the script strict)
     let ndir = stmts.iter().take_while(|s| s.kind() == Kind::ExpressionStatement && s.expression().is_some_and(|x| x.kind() == Kind::StringLiteral)).count();
     let directives = if ndir == 0 { 0 } else { end(stmts[ndir - 1]) };
+    // ... and gives the script's value until an expression statement does
+    let value = stmts[..ndir].last().and_then(|s| s.expression()).map_or(String::new(), |x| format!(" = {}", &code[start(code, x)..end(x)]));
     let mut rw = Rewrite::default();
     rw.visit(code, sf.as_node(), true, true, directives);
     if rw.refused {
@@ -321,10 +347,12 @@ fn script(code: &str) -> Option<String> {
             prologue.push_str(&format!("if (!({} in __tsn_ctx)) __tsn_ctx.{v} = void 0;", quote(v)));
         }
     }
-    for f in &rw.funcs {
-        prologue.push_str(&format!("__tsn_ctx.{f} = {f};"));
+    // `__tsn_fn<i>`'s initializer is the one place where a function's name is the declaration, not the context's property
+    // (hir_vm.rs vm_free)
+    for (i, f) in rw.funcs.iter().enumerate() {
+        prologue.push_str(&format!("let {FN_PREFIX}{i} = {f};__tsn_ctx.{f} = {FN_PREFIX}{i};"));
     }
-    let text = format!("__tsn_register({}, function (__tsn_ctx) {{{}\nlet __tsn_cv;{prologue}\n{body}\n;return __tsn_cv;\n}});\n", quote(code), &code[..directives]);
+    let text = format!("__tsn_register({}, function (__tsn_ctx) {{{}\nlet __tsn_cv{value};{prologue}\n{body}\n;return __tsn_cv;\n}});\n", quote(code), &code[..directives]);
     // the function must also be valid code of a module (strict mode syntax: the generated file is one)
     let m = parse("/vm-scripts.mjs", &format!("import {{ register as __tsn_register }} from \"{SPEC}\";\n{text}"));
     if !m.diagnostics().is_empty() || !m.js_diagnostics().is_empty() {
@@ -335,8 +363,8 @@ fn script(code: &str) -> Option<String> {
 
 /// The generated module for `codes` in directory `dir`: (path, text), or None when no script can be compiled. Records the
 /// path for `is_script_file`.
-pub fn generate(dir: &str, codes: &[String]) -> Option<(String, String)> {
-    let parts: Vec<String> = codes.iter().filter_map(|c| script(c)).collect();
+pub fn generate(dir: &str, codes: &[Code]) -> Option<(String, String)> {
+    let parts: Vec<String> = codes.iter().filter_map(|c| script(&c.0)).collect();
     if parts.is_empty() {
         return None;
     }
@@ -348,7 +376,7 @@ pub fn generate(dir: &str, codes: &[String]) -> Option<(String, String)> {
     for p in parts {
         text.push_str(&p);
     }
-    let _ = FILE.set(path.clone());
+    let _ = FILE.set((path.clone(), codes.iter().filter(|c| c.1).map(|c| c.0.clone()).collect()));
     Some((path, text))
 }
 
@@ -370,11 +398,14 @@ mod tests {
         assert!(s.contains("__tsn_cv = (a + b)"), "{s}");
         assert!(s.contains("__tsn_cv = (__tsn_ctx.x = f)"), "{s}");
         assert!(s.contains("return this;"), "{s}");
-        assert!(s.contains("__tsn_ctx.f = f;"), "{s}");
+        assert!(s.contains("let __tsn_cv;"), "{s}");
+        assert!(s.contains("let __tsn_fn0 = f;__tsn_ctx.f = __tsn_fn0;"), "{s}");
         assert!(s.contains("if (!(\"a\" in __tsn_ctx)) __tsn_ctx.a = void 0;"), "{s}");
         let s = script("\"use strict\"; for (var k in o) x = () => this").unwrap();
         assert!(s.starts_with("__tsn_register(\"\\\"use strict\\\"; for (var k in o) x = () => this\", function (__tsn_ctx) {\"use strict\";"), "{s}");
         assert!(s.contains("for ( k in o) __tsn_cv = (x = () => __tsn_ctx)"), "{s}");
+        assert!(s.contains("let __tsn_cv = \"use strict\";"), "{s}");
+        assert!(script("'a'; 'b'").unwrap().contains("let __tsn_cv = 'b';"));
     }
 
     #[test]

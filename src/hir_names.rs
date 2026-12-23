@@ -218,7 +218,7 @@ impl Lower<'_> {
         let e = |k: EK| HExpr { k, ty: HTy::Other };
         let name = left.text().to_string();
         let v = self.expr_named(right, &name)?;
-        if !strict {
+        if !strict || self.vm_builtin(left) {
             return Ok(Some(EK::Assign(self.global_place(left, &name), None, Box::new(v))));
         }
         let t = self.tmp(left, "global store");

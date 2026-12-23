@@ -770,8 +770,7 @@ impl<'c> Lower<'c> {
         {
             let (owner, did) = (self.decl(f), self.decl(f.parameters()[0]));
             self.capture(owner, did, stack);
-        }
-        if n.kind() == Kind::Identifier
+        } else if n.kind() == Kind::Identifier
             && !n.parent().is_some_and(|p| skip_name(p) == Some(n))
             && let Some(sym) = self.value_symbol(n)
             && let Some(d) = vars::value_decl(sym)

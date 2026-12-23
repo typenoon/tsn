@@ -70,6 +70,39 @@ console.log((vm as any).createScript("count * 3").runInContext(c1));
 console.log(vm.runInThisContext("shared + 1"));
 console.log(new vm.Script("typeof shared", "file.js").runInThisContext());
 
+// a top-level function is a property of the context: its name reads and writes that property, in closures too
+const fns: any = vm.createContext({});
+console.log(vm.runInNewContext("function f() { return 1; } this.f = () => 2; f()"));
+vm.runInContext("function f() { return 1; } function callF() { return f(); } const viaClosure = () => ({ f }).f(); this.viaClosure = viaClosure", fns);
+console.log(fns.f(), fns.callF(), fns.viaClosure(), fns.f.name);
+fns.f = () => "host";
+console.log(fns.callF(), fns.viaClosure(), vm.runInContext("f() + typeof f", fns));
+console.log(vm.runInContext("function fact(n) { return n < 2 ? 1 : n * fact(n - 1); } fact(5)", fns));
+fns.savedFact = fns.fact;
+fns.fact = () => 100;
+console.log(vm.runInContext("savedFact(3)", fns));
+console.log(vm.runInContext("function r() {} r = 2; r++; r", fns), fns.r);
+console.log(vm.runInContext("function s() { return 1; } var s = 5; s", fns), fns.s);
+console.log(vm.runInContext("function d() { return 1; } function d() { return 2; } d()", fns), fns.d());
+console.log(vm.runInContext("function t1() {} function t2() {} ({ t1, k: t2 } = { t1: 3, k: 4 }); [t1, t2].join()", fns), fns.t1, fns.t2);
+console.log(vm.runInContext("var early = e1(); function e1() { return 'hoisted'; } early", fns));
+console.log(vm.runInContext("function outer(f) { return f; } outer(7)", fns), vm.runInContext("function o2() { function f() { return 'inner'; } return f(); } o2()", fns), fns.f());
+
+// a directive is an expression statement: the script's value until another one runs
+console.log(vm.runInNewContext("'hello'"), vm.runInNewContext("'use strict'"), vm.runInNewContext("'a'; \"b\"; var q = 1; function z() {}"), vm.runInNewContext("'a'; 2"));
+
+// a strict store to a built-in that the context object does not have makes a property of the context
+console.log(vm.runInNewContext("'use strict'; Math = 1; Math"), typeof Math.max);
+const strict: any = vm.createContext({});
+console.log(vm.runInContext("'use strict'; (function () { JSON = 'mine'; globalThis = 4; })(); JSON", strict), strict.JSON, strict.globalThis);
+show(() => vm.runInContext("'use strict'; notThere = 1", strict));
+
+// built-ins and globals that only the scripts name: their modules run before the program
+console.log(vm.runInNewContext("typeof Atomics + ':' + typeof WebAssembly + ':' + typeof Intl"));
+console.log(vm.runInNewContext("Atomics.add(new Int32Array([5]), 0, 2)"), vm.runInNewContext("typeof WebAssembly.Module"));
+console.log(vm.runInThisContext("new URL('https://example.com/a?b=2').searchParams.get('b')"), new vm.Script("typeof EventTarget").runInThisContext());
+console.log(vm.runInNewContext("typeof URLSearchParams + typeof Buffer"), vm.runInThisContext("typeof Buffer.from"));
+
 // option errors
 show(() => new vm.Script("1", { lineOffset: 1.5 } as any));
 show(() => new vm.Script("1", { filename: 3 } as any));

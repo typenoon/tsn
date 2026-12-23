@@ -801,15 +801,16 @@ impl Lib {
 /// then the ON_DEMAND modules present (only in the program when the source mentions the global / name, see `needed`);
 /// each runs after its own dependencies (one module order from these roots and the entry).
 /// `extra`: other files of the program whose global uses count too (CommonJS files only require() runs, modules only
-/// import() loads: they are not in `order` yet).
-pub fn global_roots(c: &mut tsrs_checker::Checker, lib: &Lib, order: &[P<SourceFile>], extra: &[P<SourceFile>]) -> Result<Vec<P<SourceFile>>, String> {
+/// import() loads: they are not in `order` yet). `more`: globals used elsewhere (node:vm's compiled scripts).
+pub fn global_roots(c: &mut tsrs_checker::Checker, lib: &Lib, order: &[P<SourceFile>], extra: &[P<SourceFile>], more: &[&'static str]) -> Result<Vec<P<SourceFile>>, String> {
     if lib.bootstrap.len() != BOOTSTRAP.len() {
         // without them Array.prototype.map & co. would not exist at run time
         let missing: Vec<String> = bootstrap_files().into_iter().filter(|f| !std::path::Path::new(f).is_file()).collect();
         return Err(format!("v2: the built-in lib modules are missing: {} (TSN_LIB must name the lib directory with js/ and node/)", missing.join(", ")));
     }
-    let scan: Vec<P<SourceFile>> = order.iter().chain(extra.iter().filter(|f| !order.contains(f))).copied().collect();
-    let used = globals_used(c, &scan);
+    let scan = order.iter().chain(extra.iter().filter(|f| !order.contains(f))).map(|f| f.as_node());
+    let mut used = globals_used(c, scan);
+    used.extend(more);
     let mut roots: Vec<P<SourceFile>> = lib.bootstrap.clone();
     let used_mods = GLOBALS.iter().filter(|g| used.contains(&g.0)).map(|g| g.1);
     // ON_DEMAND modules are loaded only when a source file mentions their names (`needed`): present means used
@@ -823,10 +824,10 @@ pub fn global_roots(c: &mut tsrs_checker::Checker, lib: &Lib, order: &[P<SourceF
     Ok(roots)
 }
 
-/// The GLOBALS the modules in `order` reference: an identifier of that name resolving to a declaration-file global (the
-/// text scan of `needed` only decides which files the program loads; a mention in a comment or a local of the same name
-/// does not make the module run).
-fn globals_used(c: &mut tsrs_checker::Checker, order: &[P<SourceFile>]) -> Vec<&'static str> {
+/// The GLOBALS the code in `nodes` (modules, functions) references: an identifier of that name resolving to a
+/// declaration-file global (the text scan of `needed` only decides which files the program loads; a mention in a comment
+/// or a local of the same name does not make the module run).
+pub fn globals_used(c: &mut tsrs_checker::Checker, nodes: impl IntoIterator<Item = P<Node>>) -> Vec<&'static str> {
     fn walk(c: &mut tsrs_checker::Checker, n: P<Node>, used: &mut Vec<&'static str>) {
         if n.kind() == Kind::Identifier {
             if let Some(&(g, _, _)) = GLOBALS.iter().find(|x| x.0 == n.text()) {
@@ -863,8 +864,8 @@ fn globals_used(c: &mut tsrs_checker::Checker, order: &[P<SourceFile>]) -> Vec<&
         });
     }
     let mut used = Vec::new();
-    for &f in order {
-        walk(c, f.as_node(), &mut used);
+    for n in nodes {
+        walk(c, n, &mut used);
         if used.len() == GLOBALS.len() {
             break;
         }
