@@ -38,6 +38,8 @@ pub struct Plan {
     pub decls: String,
     pub entry: String,
     pub text: String,
+    /// The checked copy eliminates a general remainder on every turn.
+    pub reduces_remainder: bool,
 }
 
 fn use_counts(f: &LFunc) -> Vec<usize> {
@@ -2163,6 +2165,7 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
     } else {
         Vec::new()
     };
+    p.reduces_remainder |= !reduced.is_empty();
     for &(_, q, d) in &reduced {
         let x = fr.v(q);
         let _ = writeln!(o, "  if (__builtin_expect(!({x} >= 0.0 && {x} < {d}.0 && (double)(uint32_t){x} == {x}), 0)) goto {miss};");
@@ -3263,6 +3266,7 @@ mod tests {
         ];
         let emit = |f: &LFunc| plan(f, &emit_gc::frame(f), &Strings::default(), &switch::Switches::new(f)).text;
         let code = emit(&f);
+        assert!(plan(&f, &emit_gc::frame(&f), &Strings::default(), &switch::Switches::new(&f)).reduces_remainder);
         for x in ["v3", "v4"] {
             let check = format!("{x} >= 0.0 && {x} < 255.0 && (double)(uint32_t){x} == {x}");
             assert!(code.find(&check).unwrap() < code.find("f1i_1:;").unwrap());
@@ -3283,6 +3287,7 @@ mod tests {
         }
         f.blocks[1].term = LTerm::Branch(11, 1, vec![8, 10], 1, vec![7, 10]);
         let bad = emit(&f);
+        assert!(!plan(&f, &emit_gc::frame(&f), &Strings::default(), &switch::Switches::new(&f)).reduces_remainder);
         assert!(!bad.contains(" ? v7 - v6") && !bad.contains(" ? v9 - v6"));
     }
 
