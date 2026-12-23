@@ -410,11 +410,17 @@ fn main_inner() {
     let mut lib = {
         let mut srcs = project_sources(program);
         srcs.extend(v2_js.iter().map(|x| x.1));
-        let required = if srcs.iter().any(|f| f.file_name().ends_with(".cts")) {
+        let mut required = if srcs.iter().any(|f| f.file_name().ends_with(".cts")) {
             npm::cts_builtins(&mut program.get_type_checker(&Default::default()), &srcs)
         } else {
             Vec::new()
         };
+        // An ABI parameter can be the only reference to a typed array.
+        // Discover the provider before erasing type-only references. The
+        // linker still roots it only for value uses or an actual view ABI.
+        if embed::header_path(check).is_some() {
+            required.push("internal/bytes");
+        }
         nodelib::needed(&srcs, &required)
     };
     lib.extend(v2_js.iter().map(|x| x.0.clone()));

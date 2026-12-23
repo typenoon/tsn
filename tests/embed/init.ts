@@ -10,3 +10,8 @@ export function hello(): number {
 export function badMessage(): void {
     throw { toString() { throw new Error("secondary"); } };
 }
+
+// No typed array constructor in the module. The host supplies the only view.
+export function readByte(bytes: Uint8Array): number {
+    return bytes[0];
+}

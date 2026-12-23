@@ -19,6 +19,8 @@ int main(int argc, char **argv) {
     double n = -1;
     if (mode == 1) {
         assert(status == TSN_OK);
+        const uint8_t bytes[] = {99};
+        assert(tsn_export_readByte(bytes, 1, &n) == TSN_OK && n == 99);
         assert(tsn_export_badMessage() == TSN_ERR_EXCEPTION);
         assert(strstr(tsn_embed_last_error(), "string conversion failed"));
         assert(tsn_export_hello(&n) == TSN_OK && n == 17);
