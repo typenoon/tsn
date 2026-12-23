@@ -28,6 +28,21 @@ for name in edge queue init; do
         fi
     done
 done
+# Inspect the budget through a test-only runtime copy. Do not expose a
+# diagnostic entry point in archives linked by real hosts.
+(
+    unset TSN2_GC_NURSERY TSN2_GC_STRESS
+    export TSN_HOME="$tmp/probe" TSN_CACHE_DIR="$tmp/cache"
+    mkdir "$TSN_HOME"
+    cp -R "$src/../../rt" "$TSN_HOME/"
+    ln -s "$src/../../lib" "$src/../../tools" "$TSN_HOME/"
+    echo 'size_t probe_budget(void) { return tsn2_gc.young_budget; }' >> "$TSN_HOME/rt/tsn2_embed_abi.h"
+    "$tsn" build --staticlib "$src/budget.ts" -o "$tmp/libbudget.a" "$@"
+    "$cc" -std=c11 -O2 -ffp-contract=off -Wall -Werror -I"$tmp" "$src/budget.c" "$tmp/libbudget.a" "${libs[@]}" -o "$tmp/budget"
+    for polls in 0 1 8; do "$tmp/budget" "$polls" 0; done
+    TSN2_GC_NURSERY=256K "$tmp/budget" 1 256
+    TSN2_GC_NURSERY=4M "$tmp/budget" 1 4096
+)
 # Reject a bad interface without damaging either existing output.
 cp "$src/tsconfig.json" "$tmp/"
 cp "$tmp/libinit.a" "$tmp/before.a"

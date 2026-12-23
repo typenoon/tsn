@@ -114,6 +114,13 @@ TSN2_FN void tsn2_embed_leave(bool closing) {
   if (closing) {
     tsn2_embed_state = 2;
     tsn2_embed_dispose();
+  } else if (!tsn2_nursery_max) {
+    // Count only calls that allocate. Extra empty steps between frames
+    // must not dilute the signal from an allocation-heavy export.
+    uint64_t total = tsn2_gc_total();
+    if (total != tsn2_embed_last_total && tsn2_embed_entries < UINT32_MAX)
+      tsn2_embed_entries++;
+    tsn2_embed_last_total = total;
   }
   tsn2_gc.stack_base = NULL;
   __atomic_clear(&tsn2_embed_busy, __ATOMIC_RELEASE);

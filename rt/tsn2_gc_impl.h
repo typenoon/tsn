@@ -58,6 +58,11 @@ TSN2_FN size_t tsn2_gc_envsize(const char *n, size_t def) {
   return v > 0 ? (size_t)v : def;
 }
 TSN2_VAR bool tsn2_turn_on, tsn2_turn_pend, tsn2_turn_miss;   // minor collections at turn boundaries (tsn2_gc_turn, below)
+#ifdef TSN2_EMBED
+// Completed host calls that allocated since the previous collection.
+TSN2_VAR uint64_t tsn2_embed_last_total;
+TSN2_VAR uint32_t tsn2_embed_entries;
+#endif
 TSN2_VAR size_t tsn2_nursery_max;   // the nursery size TSN2_GC_NURSERY fixes, or 0
 TSN2_VAR size_t tsn2_gc_next_span, tsn2_gc_idle_span;   // heap span (hi - lo) triggers for major / idle-major collection
 TSN2_VAR size_t tsn2_gc_next_pin_pages, tsn2_gc_idle_pin_pages;   // dynamic pinned-nursery-page thresholds for major / idle-major GC
@@ -1944,6 +1949,20 @@ TSN2_FN __attribute__((noinline)) void tsn2_gc_collect(bool major) {
   }
   tsn2_gc_thp(true);   // keep nursery on THP (and old space NOHUGEPAGE when nursery is enabled)
   tsn2_hcs_seen = tsn2_nhcs;
+#ifdef TSN2_EMBED
+  // Small repeated calls should not eventually pay for a full-sized nursery.
+  // Estimate allocation pressure per allocating host call. Grow as usual above
+  // 8 KiB, hold between 4 and 8 KiB, and halve at or below 4 KiB. Keeping
+  // distinct thresholds avoids oscillation. An explicit size always wins.
+  uint32_t entries = tsn2_embed_entries;
+  tsn2_embed_entries = 0;
+  if (!tsn2_nursery_max && entries >= tsn2_gc.young_budget / 8192) {
+    if (entries >= tsn2_gc.young_budget / 4096 && tsn2_gc.young_budget > (1u << 20)) {
+      size_t next = tsn2_gc.young_budget / 2;
+      tsn2_gc.young_budget = next < (1u << 20) ? 1u << 20 : next;
+    }
+  } else
+#endif
   if (!major) {
     size_t cap = tsn2_nursery_cap();
     if (tsn2_gc.young_budget < cap) {

@@ -83,6 +83,24 @@ the last frame in `frame.ppm` in the working directory. It needs `rustc` and
 a matching `tsn` on `PATH` (or set `TSN` to an absolute executable path).
 It requires no display or GPU.
 
+## Memory and latency
+
+The static library starts with a 1 MiB allocation budget for the young
+generation. It adapts automatically. At collection time the runtime estimates
+pressure from the budget and the number of completed host calls that allocated
+since the last collection. An empty event loop step does not count.
+
+- At roughly 4 KiB or less per allocating call, the budget halves toward 1 MiB.
+- Between 4 and 8 KiB it stays steady.
+- Above 8 KiB, or during a long call with no intervening returns, minor
+  collections can grow the budget as in a standalone program.
+
+This heuristic trades collection frequency against memory and occasional
+pauses. It sets neither a memory limit nor a frame deadline. To hold the
+budget fixed, set `TSN2_GC_NURSERY` before startup, for example
+`TSN2_GC_NURSERY=2M ./host`. Standalone executables keep their existing
+defaults.
+
 ## What crosses the boundary
 
 Use a `.ts` or `.mts` entry. Directly export each function the host should
