@@ -574,6 +574,26 @@ fn prepare_mir(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opts,
         }
         crate::prof::mark("v2: escape analysis");
     }
+    // The full stack analysis is opt-in. The independent, bounded array
+    // proof records its decisions in FuncPred.stack (part of the unit key).
+    // Forge cannot lower a C-frame stack literal without falling back to C.
+    #[cfg(feature = "forge")]
+    let forge = emit_c::forge::on();
+    #[cfg(not(feature = "forge"))]
+    let forge = false;
+    if opts.alloc && !opts.stack && !opts.ek && !forge && !super::acccount::on() && !super::esccount::on()
+        && !std::env::var("TSN_V2_STACK_SCAN").is_ok_and(|v| v == "0")
+    {
+        let mut sites = 0;
+        for f in &funcs {
+            if let Some(p) = preds.funcs.get_mut(&f.id) {
+                sites += super::mir_escape::stack_scans(f, p);
+            }
+        }
+        if std::env::var_os("TSN_V2_STATS").is_some() {
+            eprintln!("v2 stack: {sites} bounded array scans");
+        }
+    }
     // shared immutable empty object literal `{}` for read-only default options (src/mir_emptyobj.rs)
     {
         let (ns, nf) = super::mir_emptyobj::run(&funcs, &mut preds);

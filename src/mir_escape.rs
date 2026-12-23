@@ -1,4 +1,5 @@
-//! Escape analysis for stack allocation (design-v2-ir.md §12.1; `TSN_V2_OPT=stack`, off by default; docs/REPORT-v2stack.md).
+//! Escape analysis for stack allocation (design-v2-ir.md §12.1).
+//! The small read-only loop proof below is independent of the full analysis (`TSN_V2_OPT=stack`, off by default).
 //!
 //! Whole program, on the final MIR and predictions (after inlining), before the per-function stage:
 //!   - every function gets a summary per parameter (index 0 = `this`, i + 1 = parameter i): NONE (the callee never lets the
@@ -41,6 +42,82 @@ pub const MAX_ARR: usize = 16;
 /// REPORT-v2stack step 1 addendum), 16 for longer literals
 pub fn arr_cap(n: usize) -> u32 {
     if n <= 8 { 8 } else { 16 }
+}
+
+/// A dense literal (including inlined rest) used exactly as `a.length` and
+/// `a[i]` in a counted loop. Neither access can call a prototype getter:
+/// the only entry starts at zero and the only back edge adds one to an
+/// in-bounds index. No alias survives to observe reuse of the stack slot.
+/// Two sites of at most 8 elements cost at most 2 * 128 aligned bytes.
+pub fn stack_scans(f: &Func, p: &mut FuncPred) -> usize {
+    if f.gk != super::hir::GenKind::None || p.dead_fn || !p.stack.is_empty()
+        || !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(&i.op, Op::NewArr(xs) if (1..=8).contains(&xs.len())))
+    {
+        return 0;
+    }
+    let mut defs = vec![None; f.tys.len()];
+    let mut uses = vec![0usize; f.tys.len()];
+    let mut incoming = vec![Vec::new(); f.blocks.len()];
+    let mut count = |v: ValId| uses[v as usize] += 1;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for i in &b.insts {
+            defs[i.dst as usize] = Some(&i.op);
+            super::predict::for_each_operand(&i.op, &mut count);
+        }
+        match b.term {
+            Term::Branch(v, ..) | Term::Return(v) | Term::Throw(v, ..) => count(v),
+            Term::Jump(..) | Term::Unreachable => {}
+            Term::Yield { .. } | Term::Await { .. } => return 0,
+        }
+        // Includes both instruction exceptions and explicit throws to a handler.
+        for (t, args) in mir::edges(b) {
+            args.iter().copied().for_each(&mut count);
+            incoming[t as usize].push((bi, args));
+        }
+    }
+    let def = |v: ValId| defs[v as usize];
+    let mut dom = None;
+    for (h, head) in f.blocks.iter().enumerate().skip(1) {
+        let Term::Branch(test, yes, _, no, _) = head.term else { continue };
+        let body = yes as usize;
+        if yes == no || body == 0 || incoming[body].len() != 1 || incoming[h].len() != 2 {
+            continue;
+        }
+        let Some(Op::Bin(BinOp::Lt, i, len)) = def(test) else { continue };
+        let Some(Op::GetProp(a, key)) = def(*len) else { continue };
+        let Some(Op::NewArr(xs)) = def(*a) else { continue };
+        let Some(slot) = head.params.iter().position(|v| v == i) else { continue };
+        if key != "length" || !(1..=8).contains(&xs.len()) || uses[*a as usize] != 2
+            || p.insts.contains_key(a) || !head.insts.iter().any(|op| op.dst == test)
+            || !f.blocks[body].insts.iter().any(|op| matches!(&op.op, Op::GetElem(o, k) if o == a && k == i))
+        {
+            continue;
+        }
+        let dom = dom.get_or_insert_with(|| super::predict::Dom::new(f));
+        let (mut seed, mut step) = (false, false);
+        for &(from, args) in &incoming[h] {
+            let Some(&v) = args.get(slot) else { continue };
+            if !matches!(f.blocks[from].term, Term::Jump(t, _) if t as usize == h) {
+                continue;
+            }
+            if matches!(def(v), Some(Op::Const(mir::Const::Num(x))) if *x == 0.0) {
+                seed = true;
+            } else if dom.dominates(body, from) {
+                step = match def(v) {
+                    Some(Op::Unary(UnOp::Inc, n)) => matches!(def(*n), Some(Op::Unary(UnOp::ToNumeric, x)) if x == i),
+                    Some(Op::Bin(BinOp::Add, x, one)) if x == i => matches!(def(*one), Some(Op::Const(mir::Const::Num(x))) if *x == 1.0),
+                    _ => false,
+                };
+            }
+        }
+        if seed && step {
+            p.stack.insert(*a, 4 + arr_cap(xs.len()));
+            if p.stack.len() == 2 {
+                break;
+            }
+        }
+    }
+    p.stack.len()
 }
 
 /// what a use of a value does with it
