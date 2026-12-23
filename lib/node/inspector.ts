@@ -24,7 +24,7 @@ export class Session extends EventEmitter {
     throw codedError("ERR_INSPECTOR_NOT_WORKER", "Current thread is not a worker");
   }
   disconnect(): void {}
-  post(method: string, params?: unknown, callback?: unknown): never {
+  post(method: string, params?: unknown, callback?: unknown): void {
     validateString(method, "method");
     if (!callback && typeof params === "function") {
       callback = params;

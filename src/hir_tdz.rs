@@ -3,15 +3,13 @@
 //! only observe that through an import cycle (an importer outside every cycle runs after the exporter finished), and
 //! Node then throws `ReferenceError: Cannot access 'x' before initialization` — on a direct read of the import binding,
 //! a static `ns.x`, and a module namespace object's [[Get]].
-//! For a module in an import cycle (mod.rs `module_order` marks them; built-in implementations excluded), every such
-//! binding gets an "initialized" flag: a boolean module variable set to `true` right after the statement declaring it
-//! (statement granularity: a later declarator of the same statement reading an earlier one through another module is
-//! refused at run time like an uninitialized read), and reads of the binding from other modules check it first.
-//! Inside the declaring module (any module, in a cycle or not), a read at module top level (not inside a function) placed
-//! before the declaring statement is checked against the same flag: `new Late()` above `class Late {}` throws Node's
-//! ReferenceError. Such bindings are found syntactically (their name appears in top-level code above the declaration);
-//! only reads that resolve to the binding get the check. Reads from functions that run before the declaration are not
-//! modelled (they see undefined), nor are writes before the declaration.
+//! Modules between cycle members in DFS postorder may also be read early through hoisted functions. For every
+//! module exposed in this way (see module_components::mark_exposed, built-in implementations excluded), each such
+//! binding gets a flag set immediately after initialization. Later declarators and destructuring defaults can
+//! call back into the module and observe bindings that already finished. A hoisted function can also read a
+//! variable in its own module before it initializes. Class bodies have their own inner name binding.
+//! Outside these spans, same-module checks cover syntactic top-level reads above a declaration. Calls into
+//! functions before an ordinary local declaration and writes before initialization are not modelled there.
 use super::*;
 
 /// The flag of one binding: (flag variable, the binding's name for the message, the declaring module).
@@ -20,6 +18,8 @@ pub struct Flag {
     pub var: DeclId,
     pub name: String,
     pub file: String,
+    /// A function can run from a cyclic importer before this declaration.
+    check_calls: bool,
     /// the declaring statement's start: same-module top-level reads before it are checked
     pub start: u32,
 }
@@ -35,7 +35,7 @@ fn e(k: EK) -> HExpr {
 }
 
 /// The lexical bindings top-level statement `s` declares: (binding declaration, name).
-fn lexical_bindings(s: P<Node>) -> Vec<(P<Node>, String)> {
+fn lexical_bindings(s: P<Node>, path: &str, g: &Globals) -> Vec<(P<Node>, String)> {
     match s.kind() {
         Kind::VariableStatement => {
             let list = s.as_variable_statement().declaration_list;
@@ -52,30 +52,28 @@ fn lexical_bindings(s: P<Node>) -> Vec<(P<Node>, String)> {
             }
             out
         }
-        Kind::ClassDeclaration => s.name().map(|x| vec![(s, x.text().to_string())]).unwrap_or_default(),
+        // NodeNext emits a const for each retained .cts import.
+        Kind::ImportDeclaration if g.cts_sources.contains_key(&s) => vec![(s, "import".into())],
+        Kind::ClassDeclaration => vec![(s, s.name().map_or("default", |x| x.text()).to_string())],
+        Kind::ExportAssignment if !s.as_export_assignment().is_export_equals() && g.vars.contains(&decl_id(path, s)) => vec![(s, "default".into())],
         _ => vec![],
     }
 }
 
 /// The ids of `file`'s lexical bindings and of their flags (Module::lexical).
-pub fn lexical_ids(file: P<SourceFile>, flags: &FxHashMap<DeclId, Flag>) -> FxHashSet<DeclId> {
+pub fn lexical_ids(file: P<SourceFile>, g: &Globals) -> FxHashSet<DeclId> {
     let path = file.file_name();
     let mut out = FxHashSet::default();
     for &s in file.as_node().statements() {
-        for (b, _) in lexical_bindings(s) {
+        for (b, _) in lexical_bindings(s, path, g) {
             let id = decl_id(path, b);
             out.insert(id);
-            out.extend(flags.get(&id).map(|f| f.var));
-        }
-        // `export default <expr>`: the binding *default* is lexical
-        if s.kind() == Kind::ExportAssignment && !export_default_name(s) && !s.as_export_assignment().is_export_equals() {
-            out.insert(decl_id(path, s));
+            out.extend(g.tdz.get(&id).map(|f| f.var));
         }
     }
     out
 }
 
-/// collect_globals: the flags of module `file` (when it is in an import cycle) become module variables.
 /// Identifier names used in top-level code of `n` (not inside functions or class bodies' methods).
 fn top_level_names(n: P<Node>, out: &mut FxHashSet<String>) {
     if is_fn(n.kind()) {
@@ -95,30 +93,30 @@ pub fn collect(file: P<SourceFile>, g: &mut Globals, vars: &mut Vec<DeclId>) {
     let cyclic = g.cyclic.contains(path);
     let mut early = FxHashSet::default(); // names used by top-level code above the current statement
     for &s in file.as_node().statements() {
-        for (b, name) in lexical_bindings(s) {
-            if !cyclic && !early.contains(&name) {
+        for (b, name) in lexical_bindings(s, path, g) {
+            // The import may have several local names. A function can
+            // read any of them before the statement even without a cycle.
+            let import = s.kind() == Kind::ImportDeclaration;
+            if !import && !cyclic && !early.contains(&name) {
                 continue;
             }
             let var = flag_id(path, b);
             g.vars.insert(var);
             vars.push(var);
-            g.tdz.insert(decl_id(path, b), Flag { var, name, file: path.to_string(), start: s.pos().source_offset().unwrap_or(0) as u32 });
+            // A re-export can lead a hoisted function back to its own
+            // still-uninitialized default expression, even via a self-import.
+            let check_calls = import || cyclic && matches!(s.kind(), Kind::VariableStatement | Kind::ExportAssignment);
+            g.tdz.insert(decl_id(path, b), Flag { var, name, file: path.to_string(), check_calls, start: s.pos().source_offset().unwrap_or(0) as u32 });
         }
         top_level_names(s, &mut early);
     }
 }
 
 impl Lower<'_> {
-    /// lower_module, after top-level statement `s`: set the flags of the bindings it declared.
-    pub(super) fn tdz_mark(&mut self, s: P<Node>, out: &mut Vec<HStmt>) {
-        if self.tdz.is_empty() {
-            return;
-        }
-        let path = self.file.file_name().to_string();
-        for (b, _) in lexical_bindings(s) {
-            if let Some(f) = self.tdz.get(&decl_id(&path, b)) {
-                out.push(HStmt::Expr(e(EK::Assign(Place::Var(Var::Module(f.var)), None, Box::new(e(EK::Bool(true)))))));
-            }
+    /// Mark each binding immediately after its initializer, including inside patterns.
+    pub(super) fn tdz_mark(&self, id: DeclId, out: &mut Vec<HStmt>) {
+        if let Some(f) = self.tdz.get(&id) {
+            out.push(HStmt::Expr(e(EK::Assign(Place::Var(Var::Module(f.var)), None, Box::new(e(EK::Bool(true)))))));
         }
     }
 
@@ -126,8 +124,9 @@ impl Lower<'_> {
     pub(super) fn module_read(&mut self, n: P<Node>, id: DeclId) -> EK {
         let read = EK::Read(self.var_of(id));
         match self.tdz.get(&id) {
-            Some(f) if f.file != self.file.file_name() || (!self.in_func && (n.pos().source_offset().unwrap_or(0) as u32) < f.start) => {
-                let f = f.clone();
+            Some(f) if f.file != self.file.file_name() || (self.in_func && f.check_calls) || (!self.in_func && (n.pos().source_offset().unwrap_or(0) as u32) < f.start) => {
+                let mut f = f.clone();
+                if n.kind() == Kind::Identifier { f.name = n.text().to_string(); }
                 self.tdz_checked(n, &f, read)
             }
             _ => read,

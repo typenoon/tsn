@@ -826,20 +826,31 @@ fn func_text(o: &mut String, f: &LFunc, strs: &Strings) {
     let sw = switch::Switches::new(f);
     let fast = m.is_none() && !super::acccount::on() && !super::acccount::guard_on() && !super::esccount::on();
     let fl = if fast { fast::plan(f, &fr, strs, &sw) } else { Default::default() };
+    let pairs = if fast { fl.str_pairs(f, &fr, &cold) } else { Default::default() };
     o.push_str(&fl.decls);
     o.push_str(&fl.entry);
+    let mut copy_uses = None;
     for (bi, b) in f.blocks.iter().enumerate() {
         let _ = writeln!(o, "b{bi}:;");
         let mut tested = None;
+        let mut copied = None;
         for (j, i) in b.insts.iter().enumerate() {
             // Fast loops already specialize these reads. Avoid growing their slow path.
             let fallback = fl.side(o, bi, j);
+            if let Some(guard) = pairs.before.get(&i.dst) {
+                o.push_str(guard);
+            }
             if fast && !fallback && cold.hot(bi)
                 && let LOp::Opt(super::lir_opt::OOp::TaGet(a, k, ek @ 0..=6, 0)) = i.op
                 && let Some(next) = b.insts.get(j + 1)
                 && matches!(next.op, LOp::TruthyV(x) if x == i.dst)
             {
                 tested = ta_test(o, f.tys[k as usize], &fr, (a, k, ek), i.dst, next.dst);
+            }
+            if fast && !fallback && (cold.hot(bi) || !cold.is_once())
+                && matches!(i.op, LOp::Opt(super::lir_opt::OOp::TaGet(..)))
+            {
+                copied = fl.ta_copy(o, f, &fr, bi, j, &mut copy_uses);
             }
             if exc::type_chk(o, f, &fr, i) {
                 continue;
@@ -854,6 +865,13 @@ fn func_text(o: &mut String, f: &LFunc, strs: &Strings) {
             exc::check(o, f, &fr, i, &|k| sites.records(&e.op, k, cold.hot(bi), strs));
             o.push_str(&super::acccount::tag(f, strs, i, &|v| fr.v(v).to_string()));
             o.push_str(&super::esccount::after(f, i, &|v| fr.v(v).to_string()));
+            if pairs.after.contains(&i.dst) {
+                let _ = writeln!(o, "sp{}:;", i.dst);
+            }
+            if copied == Some(i.dst) {
+                let _ = writeln!(o, "tc{}:;", i.dst);
+                copied = None;
+            }
             if tested == Some(i.dst) {
                 let _ = writeln!(o, "tt{}:;", i.dst);
                 tested = None;

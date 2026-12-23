@@ -3,8 +3,8 @@
 // one URLSearchParams constructor judging its argument by value, real iterators.
 //
 // Not done (says `v2: ... not supported yet` and stops, never a result that differs from Node):
-// - Internationalized domain names: hostnames with non-ASCII characters (including from percent-escapes). This needs
-//   Unicode's IDNA mapping tables. (ASCII xn-- labels are kept as written, as Node does.)
+// - Internationalized domain names in URL hosts (including from percent-escapes). Only the explicit
+//   domain conversion APIs pull in the IDNA tables. ASCII xn-- labels are kept as written.
 import { hexValue, utf8Decode, decodeComponentStrict, toWellFormed } from "./file_url.ts";
 
 function unsupported(what: string): never {
@@ -370,10 +370,32 @@ function parseHost(input: string, opaque: boolean): string | null {
     domain += String.fromCodePoint(b >= 65 && b <= 90 ? b + 32 : b);
   }
   // (an xn-- label of an ASCII domain is kept as written: Node does not validate its punycode — "xn--a", "xn--" parse)
+  return parseAsciiDomain(domain);
+}
+
+function parseAsciiDomain(domain: string): string | null {
   if (domain === "") return null;
   for (let i = 0; i < domain.length; i++) if (forbiddenDomain(domain.charCodeAt(i))) return null;
   if (endsInNumber(domain)) return parseIPv4(domain);
   return domain;
+}
+
+// Node 24's domain conversion APIs take a hostname, not a full URL. As with the hostname
+// setter, tabs and line breaks disappear, and a path, query or fragment ends the input.
+// Keep IDNA out of the ordinary URL parser's link set.
+declare function __tsn2_net_idna(domain: string, unicode: boolean): string;
+export function parseDomain(input: string, unicode: boolean): string {
+  let host = input.replace(/[\t\r\n]/g, "");
+  const end = host.search(/[\\/?#]/);
+  if (end >= 0) host = host.slice(0, end);
+  if (host.startsWith("[")) return parseHost(host, false) ?? "";
+  const decoded = decodeComponentStrict(host);
+  if (decoded === null) return "";
+  // ASCII hosts are accepted without validating xn-- labels. For Unicode input, UTS #46
+  // validates each label, including existing xn-- labels.
+  const ascii = /[^\x00-\x7f]/.test(decoded) ? __tsn2_net_idna(decoded, false) : decoded.toLowerCase();
+  const result = parseAsciiDomain(ascii) ?? "";
+  return unicode && result.includes("xn--") ? __tsn2_net_idna(result, true) : result;
 }
 
 // ---------- URL record and parsing ----------

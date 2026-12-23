@@ -2,7 +2,7 @@
 // prototype holding a function or an array per event, `_eventsCount`, `_maxListeners`, the shapeMode / kCapture symbols),
 // so inspect output, ordering and the newListener / removeListener / error semantics are Node's.
 import { AbortError, validateAbortSignal, invalidArgInstance, invalidArgType, outOfRange, codedError } from "./internal/errors.ts";
-import { kResistStop, EventTarget } from "./internal/event_target.ts";
+import { kResistStop, EventTarget, countEventTargetListeners } from "./internal/event_target.ts";
 import { validateFunction, validateObject } from "./internal/validators.ts";
 
 declare function __tsn2_null_object(): any;
@@ -50,9 +50,7 @@ export class EventEmitter {
   static captureRejections: boolean = false;
   static usingDomains: boolean = false;
 
-  static listenerCount(emitter: EventEmitter, type: string | symbol): number {
-    return emitter.listenerCount(type);
-  }
+  declare static listenerCount: typeof listenerCount;
 
   setMaxListeners(n: number): this {
     // validateNumber(n, 'setMaxListeners', 0)
@@ -361,8 +359,12 @@ export const captureRejectionSymbol = kRejection;
 export const usingDomains = false;
 export const defaultMaxListeners = 10;
 
-export function listenerCount(emitter: EventEmitter, type: string | symbol): number {
-  return emitter.listenerCount(type);
+// Node v24.22.2 lib/events.js listenerCount. An emitter's own method takes precedence over EventTarget.
+export function listenerCount(emitter: EventEmitter | EventTarget, type: string | symbol): number {
+  const ee = emitter as EventEmitter;
+  if (typeof ee.listenerCount === "function") return ee.listenerCount(type);
+  if (emitter instanceof EventTarget) return countEventTargetListeners(emitter, type);
+  throw invalidArgInstance("emitter", "EventEmitter or EventTarget", emitter);
 }
 
 export function getEventListeners(emitter: EventEmitter, type: string | symbol): Fn[] {
@@ -547,6 +549,7 @@ export function addAbortListener(signal: AbortSignal, listener: (event: Event) =
 
 // the CommonJS shape: require("events") is EventEmitter, with the module functions as its own properties
 const statics = EventEmitter as unknown as Record<string, unknown>;
+statics.listenerCount = listenerCount;
 statics.once = once;
 statics.on = on;
 statics.getEventListeners = getEventListeners;

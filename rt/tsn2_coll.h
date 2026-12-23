@@ -639,15 +639,30 @@ TSN2_GC_KIND(TSN2_K_MAP, tsn2_coll_trace)
 TSN2_GC_KIND(TSN2_K_SET, tsn2_coll_trace)
 TSN2_GC_KIND(TSN2_K_COLLITER, tsn2_colliter_trace)
 
+// A stack iterator cannot be exposed to a custom @@iterator or next.
+// Check values, too: replacing a data property need not change its shape.
+typedef struct TsnIterMethods2 {
+  TsnHC2 *hc, *parent;
+  uint32_t iter, next;
+  TsnV iter_fn, next_fn;
+} TsnIterMethods2;
+TSN2_VAR TsnIterMethods2 tsn2_coll_methods[2];
+static inline bool tsn2_colliter_plain(bool map) {
+  TsnObj2 *p = map ? tsn2_colliter_proto : tsn2_setiter_proto;
+  const TsnIterMethods2 *m = &tsn2_coll_methods[map];
+  return p->hc == m->hc && p->s[m->next] == m->next_fn &&
+         p->hc->proto->hc == m->parent && p->hc->proto->s[m->iter] == m->iter_fn;
+}
+
 // `for (x of m.keys())` (and values / entries; destructuring too) where that call's only use is the iteration record in the
 // frame (src/lir_iter.rs, OOp::IterHereKV): when m is a Map / Set without own properties whose prototype's method is a
 // built-in iterator method (a data property), the Map / Set Iterator goes into the frame's buffer `k` (TSN2_KV_WORDS words)
-// instead of the heap — only the record ever holds it (no code sees the iterator), and the collector sees its map and
+// instead of the heap — only the record holds it until IteratorClose (tsn2_iter_lib.h), and the collector sees its map and
 // epoch through the conservative scan of the frame. Otherwise the method is called as `m.keys()` would, and the record
-// made from its result. The check is cached per site (cache `c`) by the receiver's class, the prototype's class and
-// tsn2_proto_epoch.
+// made from its result. Cache only the factory slot. A write to an existing data property may leave both
+// the class and prototype epoch unchanged, so recheck its value at each call.
 #define TSN2_KV_WORDS 8
-typedef struct TsnKVC2 { TsnHC2 *h, *ph; uint64_t ep; int kind; TsnStr2 *k; TsnIC2 ic; } TsnKVC2;
+typedef struct TsnKVC2 { TsnHC2 *h, *ph; uint64_t ep; int slot; TsnStr2 *k; TsnIC2 ic; } TsnKVC2;
 TSN2_FN TsnV tsn2_get_iterator_kv_at(TsnIter2 *it, uint64_t *k, TsnV o, const char *name, TsnKVC2 *c) {
   if (tsn2_isobj(o)) {
     TsnObj2 *ob = tsn2_o(o); TsnHC2 *h = ob->hc;
@@ -656,24 +671,30 @@ TSN2_FN TsnV tsn2_get_iterator_kv_at(TsnIter2 *it, uint64_t *k, TsnV o, const ch
       TsnObj2 *p = map ? tsn2_map_proto : tsn2_set_proto;
       if (h != c->h || p->hc != c->ph || c->ep != tsn2_proto_epoch) {
         if (!c->k) c->k = tsn2_iname(name);
-        c->h = h; c->ph = p->hc; c->ep = tsn2_proto_epoch; c->kind = -1;
-        int i = h->proto == p && h->nkeys == 0 ? tsn2_hc_find(p->hc, c->k) : -1;
-        if (i >= 0 && !(tsn2_hc_attr(p->hc, (uint32_t)i) & TSN2_A_ACC)) {
-          TsnV f = *tsn2_slot(p, (uint32_t)i);
-          if (tsn2_isfn(f)) {
-            TsnCode2 fc = ((TsnFn2 *)tsn2_o(f))->code;
-            c->kind = map ? (fc == tsn2_mapp_keys ? 0 : fc == tsn2_mapp_values ? 1 : fc == tsn2_mapp_entries ? 2 : -1)
-                          : (fc == tsn2_setp_values ? 1 : fc == tsn2_setp_entries ? 2 : -1);
-          }
+        c->h = h; c->ph = p->hc; c->ep = tsn2_proto_epoch; c->slot = -1;
+        if (h->proto == p && !h->nkeys && !((h->oflags | p->hc->oflags) & TSN2_HC_DICT)) {
+          int i = tsn2_hc_find(p->hc, c->k);
+          if (i >= 0 && !(tsn2_hc_attr(p->hc, (uint32_t)i) & TSN2_A_ACC)) c->slot = i;
         }
       }
-      if (c->kind >= 0) {
+      int kind = -1;
+      if (c->slot >= 0 && tsn2_colliter_plain(map)) {
+        TsnV f = *tsn2_slot(p, (uint32_t)c->slot);
+        if (tsn2_isfn(f)) {
+          TsnCode2 fc = ((TsnFn2 *)tsn2_o(f))->code;
+          kind = map ? (fc == tsn2_mapp_keys ? 0 : fc == tsn2_mapp_values ? 1 : fc == tsn2_mapp_entries ? 2 : -1)
+                     : (fc == tsn2_setp_values ? 1 : fc == tsn2_setp_entries ? 2 : -1);
+        }
+      }
+      if (kind >= 0) {
         TsnColl2 *cl = (TsnColl2 *)ob;
         if (!cl->ep) tsn2_coll_epoch(cl, NULL);
         k[1] = (uint64_t)(sizeof(TsnCollIter2) / 8) | ((uint64_t)TSN2_GK_OBJ << 32) | (0x57ACull << 48);   // (tsn2_stk.h TSN2_STK_HDR)
         TsnCollIter2 *ci = (TsnCollIter2 *)(void *)(k + 2);
-        ci->hc = cl->st == 1 ? tsn2_setiter_root : tsn2_colliter_root; ci->s0 = TSN2_UNDEF; ci->c = cl; ci->pos = cl->first; ci->kind = c->kind; ci->ep = cl->ep;
-        return tsn2_iter_init(it, tsn2_ov((TsnObj2 *)ci), TSN2_IT_COLL);
+        ci->hc = cl->st == 1 ? tsn2_setiter_root : tsn2_colliter_root; ci->s0 = TSN2_UNDEF; ci->c = cl; ci->pos = cl->first; ci->kind = kind; ci->ep = cl->ep;
+        TsnV r = tsn2_iter_init(it, tsn2_ov((TsnObj2 *)ci), TSN2_IT_COLL);
+        it->stk = TSN2_IT_STK_KV;
+        return r;
       }
     }
   }

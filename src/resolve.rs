@@ -20,6 +20,9 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Import,
+    /// Static TS imports in a project that permits extension probing. Still
+    /// uses import conditions and exact targets for package maps.
+    TsImport,
     Require,
 }
 
@@ -46,16 +49,21 @@ pub trait Fs {
 pub struct OsFs;
 
 // Shared by the npm resolver and the tsrs host for a single compiler invocation.
-static GENERATED_JS: std::sync::OnceLock<FxHashMap<String, String>> = std::sync::OnceLock::new();
+type GeneratedJs = FxHashMap<String, (String, Option<Format>)>;
+static GENERATED_JS: std::sync::OnceLock<GeneratedJs> = std::sync::OnceLock::new();
 
-pub fn install_js(files: FxHashMap<String, String>) -> &'static FxHashMap<String, String> {
+pub fn install_js(files: GeneratedJs) -> &'static GeneratedJs {
     assert!(GENERATED_JS.set(files).is_ok());
     GENERATED_JS.get().unwrap()
 }
 
+pub fn is_generated_js(name: &str) -> bool {
+    GENERATED_JS.get().is_some_and(|files| files.contains_key(name))
+}
+
 impl Fs for OsFs {
     fn is_file(&self, p: &Path) -> bool {
-        p.is_file() || GENERATED_JS.get().is_some_and(|files| p.to_str().is_some_and(|name| files.contains_key(name)))
+        p.is_file() || p.to_str().is_some_and(is_generated_js)
     }
     fn is_dir(&self, p: &Path) -> bool {
         p.is_dir()
@@ -96,13 +104,17 @@ pub fn is_path_spec(spec: &str) -> bool {
     spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') || spec == "." || spec == ".."
 }
 
+pub fn is_package_subpath(spec: &str) -> bool {
+    spec.contains('/') && !is_path_spec(spec) && !spec.starts_with('#') && split_package(spec).is_some_and(|(_, sub)| sub != ".")
+}
+
 /// Resolve `spec` imported or required from a module in directory `dir`. Built-in modules are not handled here.
 pub fn resolve(fs: &dyn Fs, dir: &Path, spec: &str, kind: Kind) -> Result<PathBuf, Error> {
     let not_found = || Error::new(format!("Cannot find module '{spec}' imported from {}", dir.display()));
     let found = if is_path_spec(spec) {
         let p = normalize(&dir.join(spec));
         match kind {
-            Kind::Import => {
+            Kind::Import | Kind::TsImport => {
                 if spec.ends_with('/') || fs.is_dir(&p) {
                     return Err(Error::new(format!("Directory import '{}' is not supported resolving ES modules imported from {}", p.display(), dir.display())));
                 }
@@ -113,7 +125,7 @@ pub fn resolve(fs: &dyn Fs, dir: &Path, spec: &str, kind: Kind) -> Result<PathBu
     } else if kind == Kind::Require && spec.starts_with('.') {
         cjs_dot_file(fs, dir, spec)
     } else if spec.starts_with('#') {
-        package_imports(fs, dir, spec, kind)?
+        package_imports(fs, dir, spec, if kind == Kind::TsImport { Kind::Import } else { kind })?
     } else {
         package_resolve(fs, dir, spec, kind)?
     };
@@ -239,6 +251,13 @@ pub fn cjs_missing(fs: &dyn Fs, dir: &Path, spec: &str) -> bool {
 /// How Node runs the file at `p` (`.mjs`/`.cjs` by extension, `.js` by the nearest package.json's `type`; a `.js` file
 /// under no `"type"` that has ES module syntax runs as ESM — Node's syntax detection, `has_esm_syntax`).
 pub fn format(fs: &dyn Fs, p: &Path, has_esm_syntax: impl FnOnce() -> bool) -> Format {
+    // A virtual .js sits beside its TS input, even if the project's actual
+    // outDir has a different package type. Use the emitter's module format.
+    if let Some(name) = p.to_str().filter(|n| n.ends_with(".js"))
+        && let Some((_, Some(format))) = GENERATED_JS.get().and_then(|js| js.get(name))
+    {
+        return *format;
+    }
     match p.extension().and_then(|e| e.to_str()) {
         Some("mjs") => Format::Esm,
         Some("cjs") => Format::Cjs,
@@ -283,7 +302,7 @@ pub fn normalize(p: &Path) -> PathBuf {
 
 fn conditions(kind: Kind) -> &'static [&'static str] {
     match kind {
-        Kind::Import => &["node", "import", "module-sync", "node-addons", "default"],
+        Kind::Import | Kind::TsImport => &["node", "import", "module-sync", "node-addons", "default"],
         Kind::Require => &["node", "require", "module-sync", "node-addons", "default"],
     }
 }
@@ -331,9 +350,20 @@ fn package_resolve(fs: &dyn Fs, dir: &Path, spec: &str, kind: Kind) -> Result<Op
         }
         let main = pj.as_ref().and_then(|p| p.get("main")).and_then(|m| m.as_str());
         return Ok(match (kind, sub.as_str()) {
-            (Kind::Import, ".") => legacy_main(fs, &root, main),
-            (Kind::Import, _) => {
+            (Kind::Import | Kind::TsImport, ".") => legacy_main(fs, &root, main),
+            (Kind::Import | Kind::TsImport, _) => {
                 let p = normalize(&root.join(&sub));
+                // Declaration files can stand beside either a JS file or a
+                // directory entry. Probe the runtime files only after ruling
+                // out exports, preserving the original diagnostic on a miss.
+                if kind == Kind::TsImport {
+                    // normalize() removed the slash. In the original import it
+                    // excludes both an exact file and siblings like feature.js.
+                    let found = if sub.ends_with('/') { cjs_dir(fs, &p) } else { cjs_file_or_dir(fs, &p) };
+                    if found.is_some() || !fs.is_dir(&p) {
+                        return Ok(found);
+                    }
+                }
                 if fs.is_dir(&p) {
                     return Err(Error::new(format!("Directory import '{}' is not supported resolving ES modules imported from {}", p.display(), dir.display())));
                 }
@@ -381,17 +411,21 @@ fn cjs_file_or_dir(fs: &dyn Fs, p: &Path) -> Option<PathBuf> {
             return Some(q);
         }
     }
-    if fs.is_dir(p) {
-        let main = fs.read(&p.join("package.json")).and_then(|t| json::parse(&t)).and_then(|v| v.get("main").and_then(|m| m.as_str()).map(str::to_string));
-        if let Some(m) = main {
-            let q = normalize(&p.join(&m));
-            if let Some(r) = cjs_file_or_dir_no_main(fs, &q) {
-                return Some(r);
-            }
-        }
-        return cjs_index(fs, p);
+    cjs_dir(fs, p)
+}
+
+fn cjs_dir(fs: &dyn Fs, p: &Path) -> Option<PathBuf> {
+    if !fs.is_dir(p) {
+        return None;
     }
-    None
+    let main = fs.read(&p.join("package.json")).and_then(|t| json::parse(&t)).and_then(|v| v.get("main").and_then(|m| m.as_str()).map(str::to_string));
+    if let Some(m) = main {
+        let q = normalize(&p.join(&m));
+        if let Some(r) = cjs_file_or_dir_no_main(fs, &q) {
+            return Some(r);
+        }
+    }
+    cjs_index(fs, p)
 }
 
 fn cjs_file_or_dir_no_main(fs: &dyn Fs, p: &Path) -> Option<PathBuf> {
@@ -916,6 +950,43 @@ mod tests {
         assert_eq!(r(&fs, "/n", "m/functions/valid", Kind::Require).unwrap(), "/n/node_modules/m/functions/valid.js");
         assert_eq!(r(&fs, "/n", "m/classes", Kind::Require).unwrap(), "/n/node_modules/m/classes/index.js");
         assert!(r(&fs, "/n", "m/classes", Kind::Import).is_err());
+    }
+
+    #[test]
+    fn static_ts_subpaths_only_probe_legacy_packages() {
+        let fs = Mem::new(&[
+            ("/n/node_modules/@s/p/package.json", r#"{"main":"other.js"}"#),
+            ("/n/node_modules/@s/p/other.js", ""),
+            ("/n/node_modules/@s/p/a.d.ts", ""),
+            ("/n/node_modules/@s/p/a.js", ""),
+            ("/n/node_modules/@s/p/a/index.js", ""),
+            ("/n/node_modules/@s/p/b/index.js", ""),
+            ("/n/node_modules/@s/p/c/package.json", r#"{"main":"./impl.cjs"}"#),
+            ("/n/node_modules/@s/p/c/impl.cjs", ""),
+            ("/n/node_modules/@s/p/types.d.ts", ""),
+            ("/n/node_modules/m/package.json", r#"{"exports":{"./public":{"import":"./es.js","require":"./cjs.js"},"./bad":"./private"}}"#),
+            ("/n/node_modules/m/es.js", ""),
+            ("/n/node_modules/m/cjs.js", ""),
+            ("/n/node_modules/m/private.js", ""),
+            ("/n/package.json", r##"{"imports":{"#alias":"@s/p/a"}}"##),
+            ("/n/local.js", ""),
+        ]);
+        let mut cached = Cached::new(&fs);
+        let mut get = |spec, kind| cached.resolve(Path::new("/n"), spec, kind);
+        for (spec, file) in [("@s/p/a", "a.js"), ("@s/p/b", "b/index.js"), ("@s/p/c", "c/impl.cjs")] {
+            assert!(get(spec, Kind::Import).is_err());
+            assert_eq!(get(spec, Kind::TsImport).unwrap(), Path::new("/n/node_modules/@s/p").join(file));
+            assert!(get(spec, Kind::Import).is_err());
+        }
+        assert_eq!(get("@s/p/a/", Kind::TsImport).unwrap(), Path::new("/n/node_modules/@s/p/a/index.js"));
+        assert_eq!(get("@s/p/c/", Kind::TsImport).unwrap(), Path::new("/n/node_modules/@s/p/c/impl.cjs"));
+        for spec in ["@s/p/a.js/", "@s/p/other/"] {
+            assert!(get(spec, Kind::TsImport).is_err());
+        }
+        assert_eq!(get("m/public", Kind::TsImport).unwrap(), Path::new("/n/node_modules/m/es.js"));
+        for spec in ["@s/p/types", "@s/p/nope", "m/private", "m/bad", "./local", "#alias"] {
+            assert_eq!(get(spec, Kind::TsImport).unwrap_err(), get(spec, Kind::Import).unwrap_err());
+        }
     }
 
     #[test]

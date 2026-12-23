@@ -185,6 +185,7 @@ TSN2_FN int tsn2_cmp_enume(const void *x, const void *y) {
 // (every byte is written by tsn2_iter_init: a generator frame keeps a C-frame record's words, src/emit_c_exc.rs)
 typedef struct TsnIter2 { TsnHC2 *hc; TsnV src; TsnV keys; uint32_t i; uint8_t kind, done, pad_, stk; TsnV cur; } TsnIter2;
 TSN2_VAR TsnHC2 tsn2_iter_hc TSN2_I(= { .kind = TSN2_K_ITERREC });
+#define TSN2_IT_STK_KV 2  // stk: 0 heap record, 1 frame record, 2 frame record and frame collection iterator
 #define TSN2_IT(v) ((TsnIter2 *)tsn2_o(v))
 TSN2_FN TsnV tsn2_iter_init(TsnIter2 *it, TsnV src, uint8_t kind) {
   it->hc = &tsn2_iter_hc; it->src = src; it->keys = TSN2_UNDEF; it->i = 0; it->kind = kind; it->done = 0; it->pad_ = 0; it->stk = 0; it->cur = TSN2_UNDEF;
@@ -312,18 +313,26 @@ TSN2_FN TsnV tsn2_iter_rest(TsnV it) {
   if (tsn2_pend) return TSN2_UNDEF;
   return a;
 }
-// IteratorClose: the built-in iterators have no `return` method; a done record is not closed again
+// A collection iterator can acquire a return method even inside the loop. Reuse
+// only a proven absence, under the same class and prototype epoch as tsn2_getc_find.
+TSN2_VAR const TsnHC2 *tsn2_iter_no_return_h;
+TSN2_VAR uint64_t tsn2_iter_no_return_epoch;
+static inline bool tsn2_iter_can_skip_close(TsnIter2 *p) {
+  if (p->done) return true;
+  if (p->kind == TSN2_IT_COLL)
+    return tsn2_o(p->src)->hc == tsn2_iter_no_return_h && tsn2_proto_epoch == tsn2_iter_no_return_epoch;
+  return p->kind != TSN2_IT_GENERIC && p->kind != TSN2_IT_GEN;
+}
 TSN2_FN TsnV tsn2_iter_close(TsnV it) {
-  if (TSN2_IT(it)->done) return TSN2_UNDEF;
-  TSN2_IT(it)->done = 1;
-  uint8_t k = TSN2_IT(it)->kind;
-  if (k == TSN2_IT_GEN) { if (!tsn2_gen_close_fast(TSN2_IT(it)->src)) tsn2_iter_generic_close(it); }
-  else if (k == TSN2_IT_GENERIC) tsn2_iter_generic_close(it);
+  TsnIter2 *p = TSN2_IT(it);
+  bool skip = tsn2_iter_can_skip_close(p);
+  p->done = 1;
+  if (!skip && (p->kind != TSN2_IT_GEN || !tsn2_gen_close_fast(p->src))) tsn2_iter_generic_close(it);
   return TSN2_UNDEF;
 }
 static inline TsnV tsn2p_iter_close(TsnV it) {
   TsnIter2 *p = TSN2_IT(it);
-  if (__builtin_expect(p->done || (p->kind != TSN2_IT_GENERIC && p->kind != TSN2_IT_GEN), 1)) { p->done = 1; return TSN2_UNDEF; }
+  if (__builtin_expect(tsn2_iter_can_skip_close(p), 1)) { p->done = 1; return TSN2_UNDEF; }
   return tsn2_iter_close(it);
 }
 

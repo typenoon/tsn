@@ -50,6 +50,7 @@ pub mod mir_escape;
 pub mod mir_modssa;
 pub mod mir_yieldstar;
 pub mod modeval;
+mod module_components;
 mod module_graph;
 pub mod nodelib;
 pub mod npm;
@@ -262,14 +263,44 @@ fn main_inner() {
     if fs.directory_exists(&config_path) {
         config_path = tspath::combine_paths(&config_path, &["tsconfig.json"]);
     }
-    let (config, errs) = tsoptions::get_parsed_command_line_of_config_file(
+    // Both drivers consume this depfile. Let the config parser tell them which
+    // files decided extends (including package metadata and failed probes such
+    // as ./base before ./base.json). Stop tracking before loading the program.
+    let trace = std::env::var_os("TSN_DEPFILE").map(|_| Arc::new(tsrs_vfs::trackingvfs::FS::new(Arc::clone(&fs))));
+    let config_host = trace.as_ref().map(|fs| Host { fs: fs.clone(), cwd: cwd.clone() });
+    let (config, mut errs) = tsoptions::get_parsed_command_line_of_config_file(
         &config_path,
         Some(&tsrs_core::CompilerOptions::default()),
         None,
-        host,
+        config_host.as_ref().unwrap_or(host),
         None,
     );
+    // The drivers already key the entry config, which can be generated during
+    // a build. Watching it as a new input would prevent caching that build.
+    let mut original_deps = Vec::new();
+    if let Some(trace) = trace {
+        for path in trace.seen_files() {
+            if path == config_path { continue; }
+            let file = std::path::Path::new(&path);
+            if file.is_file() {
+                original_deps.push(path);
+            } else if file.is_dir() {
+                // A directory can be replaced by an extensionless config.
+                original_deps.push(format!("!dir:{path}"));
+            } else if !file.exists() {
+                original_deps.push(format!("!absent:{path}"));
+            }
+        }
+    }
+    // An unreadable entry config is reported separately. A parsed config
+    // can still carry errors in the file itself or any of its bases.
+    if let Some(parsed) = &config {
+        errs.extend(parsed.get_config_file_parsing_diagnostics().into_iter()
+            .filter(|d| d.category() == tsrs_diagnostics::Category::Error));
+    }
     if !errs.is_empty() || config.is_none() {
+        // Keep watching the files that could fix the failed lookup or parse.
+        driver::write_depfile(original_deps.into_iter());
         let mut r = diag::Report::new();
         for d in &errs {
             let file = d.file().map(|f| (f.file_name().to_string(), f.text().to_string()));
@@ -296,6 +327,16 @@ fn main_inner() {
         std::process::exit(if check || audit_opts.is_some() { 2 } else { 1 });
     }
     let mut config = config.unwrap();
+    // TS resolves paths against an explicit baseUrl, including one inherited
+    // from another config. tsrs keeps the paths owner's directory separately
+    // and consults only that field for substitutions.
+    if let Some(o) = config.compiler_options()
+        && o.paths.is_some() && !o.base_url.is_empty()
+    {
+        let mut opts = (*o).clone();
+        opts.paths_base_path.clone_from(&opts.base_url);
+        config.parsed_config.compiler_options = Some(P::new(opts));
+    }
     // tsconfig "noCheck": true is TSN_NO_TYPECHECK=1 written in the project: the program is built even when the checker reports
     // errors (a library written for an older TypeScript), and the compiler takes no type facts from the files that have errors.
     // The option itself is taken off, so the checker still says which files those are.
@@ -317,8 +358,7 @@ fn main_inner() {
     let mut check_js = config.compiler_options().is_some_and(|o| o.check_js.is_true());
     let mut config0 = with_package_js(config.with_file_names(roots.clone()));
     let mut program = load_with(if check_js { config } else { config0.with_file_names(roots.clone()) }, &fs);
-    let mut original_deps = Vec::new();
-    let fs = if decorators::needed(program) {
+    let fs = if let Some(selected) = decorators::inputs(program, &roots) {
         // A temporary entry config must not make the cache directory the
         // implicit source root. Preserve any explicit rootDir in the project.
         if program.options().root_dir.is_empty()
@@ -331,18 +371,17 @@ fn main_inner() {
             original.parsed_config.compiler_options = Some(P::new(opts));
             program = load_with(original, &fs);
         }
-        let output = decorators::lower(program, &config0, host.fs.as_ref(), check).unwrap_or_else(|mut report| {
-            driver::write_depfile(program.source_files().iter().map(|f| f.file_name().to_owned()));
+        let output = decorators::lower(program, &config0, host.fs.as_ref(), selected, &mut original_deps, check, |cfg| load_with(cfg, &fs)).unwrap_or_else(|mut report| {
+            driver::write_depfile(program.source_files().iter().map(|f| f.file_name().to_owned()).chain(original_deps.iter().cloned()));
             telemetry::write_child_meta("type_err", &report.codes(), None);
             report.finish(&dopts);
             std::process::exit(1)
         });
-        original_deps = output.deps;
         config0 = with_package_js(output.config);
         roots = config0.file_names().to_vec();
         check_js = false;
         program = load_with(config0.with_file_names(roots.clone()), &output.fs);
-        prof::mark("legacy decorators");
+        prof::mark("decorators");
         output.fs
     } else {
         fs
@@ -359,11 +398,16 @@ fn main_inner() {
     let mut all_names = roots.clone();
     let mut cg_base = config0.with_file_names(roots.clone());
     // Discover npm JavaScript files (Node's resolution, src/npm.rs) and needed Node built-in modules (lib/node/*.ts)
-    let v2_js = npm::discover(&project_sources(program));
+    let v2_js = npm::discover(program, &project_sources(program));
     let mut lib = {
         let mut srcs = project_sources(program);
         srcs.extend(v2_js.iter().map(|x| x.1));
-        nodelib::needed(&srcs)
+        let required = if srcs.iter().any(|f| f.file_name().ends_with(".cts")) {
+            npm::cts_builtins(&mut program.get_type_checker(&Default::default()), &srcs)
+        } else {
+            Vec::new()
+        };
+        nodelib::needed(&srcs, &required)
     };
     lib.extend(v2_js.iter().map(|x| x.0.clone()));
     {
@@ -389,7 +433,7 @@ fn main_inner() {
     let fs: Arc<dyn FS> = match vm_module {
         Some((path, text)) => {
             // the built-in modules that provide the globals its scripts name (a context without `Intl` reads the program's)
-            for f in nodelib::needed(&[vmscripts::parse(&path, &text)]) {
+            for f in nodelib::needed(&[vmscripts::parse(&path, &text)], &[]) {
                 if !lib.contains(&f) {
                     lib.push(f);
                 }
@@ -437,7 +481,7 @@ fn main_inner() {
     let strict_null = codegen_config.is_none();
     types::set_strict_null(strict_null);
     // TSN_DEPFILE (set by `tsn run`, driver.rs): the files this program was loaded from, for the content cache and --watch
-    driver::write_depfile(program.source_files().iter().map(|f| f.file_name().to_string()).chain(original_deps));
+    driver::write_depfile(program.source_files().iter().map(|f| f.file_name().to_string()).chain(original_deps).chain(npm::cts_json_deps(program)));
     prof::mark("lib + npm sources added, program reloaded");
 
     let mut project_files: Vec<P<SourceFile>> = Vec::new();
@@ -560,7 +604,7 @@ fn main_inner() {
     }
     if let Some(ref ao) = audit_opts {
         let root = audit_project_root.as_deref().unwrap_or("");
-        match compile::audit(&mut handle, entry, program.source_files(), root, ao) {
+        match compile::audit(&mut handle, entry, program, root, ao) {
             Ok(report) => {
                 match ao.format {
                     diag::Format::Json => print!("{}", report.to_json()),
@@ -594,7 +638,7 @@ fn main_inner() {
                     ice_loc: None,
                     quiet_notice,
                 });
-                if dopts.format == diag::Format::Json {
+                if dopts.format == diag::Format::Json || d.message == diag::check::DECORATOR {
                     let mut rep = diag::Report::new();
                     rep.push(d);
                     rep.finish(&dopts);
@@ -605,7 +649,7 @@ fn main_inner() {
             }
         }
     }
-    match compile::build(&mut handle, entry, program.source_files(), check) {
+    match compile::build(&mut handle, entry, program, check) {
         Ok(c) => {
             let libs = telemetry::link_sets_from_c(&c);
             if !check {
@@ -643,7 +687,7 @@ fn main_inner() {
                 ice_loc: None,
                 quiet_notice,
             });
-            if dopts.format == diag::Format::Json {
+            if dopts.format == diag::Format::Json || d.message == diag::check::DECORATOR {
                 let mut rep = diag::Report::new();
                 rep.push(d);
                 rep.finish(&dopts);

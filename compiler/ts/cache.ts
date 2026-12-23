@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, utimesSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, utimesSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import process from "node:process";
 import { cCompiler, findProgram, isFile } from "./env.ts";
@@ -16,17 +16,31 @@ export function dependencyList(path: string): string[] {
   return readText(path).split("\n").filter((line) => line.length > 0);
 }
 
-// Shared with src/driver.rs. A virtual JS output must not shadow a real file.
+// Shared with src/driver.rs. Generated outputs and fallbacks rely on absent paths.
 const absent = "!absent:";
+// A directory may be replaced by a config file. Ignore changes to its contents.
+const directory = "!dir:";
+
+// LOAD_AS_FILE can resolve a suffixed symlink to JSON.
+function pathSensitive(name: string): boolean {
+  return name.endsWith(".json") || name.endsWith(".json.node") || name.endsWith(".js") || name.endsWith(".mjs") || name.endsWith(".cjs");
+}
 
 function stamp(path: string): string {
+  if (path.startsWith(directory)) {
+    return statSync(path.slice(directory.length), { throwIfNoEntry: false })?.isDirectory() ? "dir" : "";
+  }
   if (path.startsWith(absent)) path = path.slice(absent.length);
   const stat = statSync(path, { throwIfNoEntry: false });
   return stat ? `${stat.size}:${stat.mtimeMs}` : "";
 }
 
 export function snapshot(files: string[]): string {
-  return JSON.stringify(files.map(stamp));
+  return JSON.stringify(files.map(file => {
+    const time = stamp(file);
+    if (!time || file.startsWith(absent) || file.startsWith(directory) || !pathSensitive(file)) return time;
+    try { return [time, realpathSync(file)]; } catch { return ""; }
+  }));
 }
 
 export function projectFiles(project: string): string[] {
@@ -81,8 +95,15 @@ function fingerprint(key: string, deps: string[], project: string[]): string {
     hash.update(JSON.stringify(file));
     if (file.startsWith(absent)) {
       if (stamp(file)) throw new Error("Generated module path now exists");
+    } else if (file.startsWith(directory)) {
+      if (!stamp(file)) throw new Error("Config lookup directory changed");
     } else {
       hash.update(readFileSync(file));
+      // JSON identity and decorator sibling checks depend on the resolved path (src/driver.rs).
+      if (pathSensitive(file)) {
+        const target = realpathSync(file);
+        if (target !== file) hash.update(JSON.stringify(["json-realpath", target]));
+      }
     }
   }
   for (const file of project) {
@@ -117,9 +138,10 @@ export function store(cache: string, key: string, deps: string[], project: strin
   const bin = join(cache, "bin");
   let destination = executable;
   try {
-    if (deps.some((file) => !file.startsWith(absent) && statSync(file).mtimeMs > started)) return executable;
+    const changed = (file: string) => !file.startsWith(absent) && !file.startsWith(directory) && statSync(file).mtimeMs > started;
+    if (deps.some(changed)) return executable;
     const cached = join(bin, fingerprint(key, deps, project));
-    if (deps.some((file) => !file.startsWith(absent) && statSync(file).mtimeMs > started)) return executable;
+    if (deps.some(changed)) return executable;
     mkdirSync(bin, { recursive: true });
     const run = join(cache, "run");
     mkdirSync(run, { recursive: true });

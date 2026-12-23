@@ -56,6 +56,10 @@ export	inspector	DOMStorage
 export	inspector	Network
 export	inspector	NetworkResources
 export	inspector	console
+export	inspector/promises	DOMStorage
+export	inspector/promises	Network
+export	inspector/promises	NetworkResources
+export	inspector/promises	console
 export	module	Module
 export	module	SourceMap
 export	module	constants
@@ -65,7 +69,6 @@ export	module	findSourceMap
 export	module	flushCompileCache
 export	module	getCompileCacheDir
 export	module	getSourceMapsSupport
-export	module	globalPaths
 export	module	register
 export	module	runMain
 export	module	setSourceMapsSupport
@@ -113,17 +116,39 @@ export	stream	compose
 export	stream	destroy
 export	stream	duplexPair
 export	stream/web	ReadableStreamTee
+export	sys	convertProcessSignalToExitCode
+export	sys	diff
+export	sys	getCallSites
+export	sys	markPromiseAsHandled
+export	sys	setTraceSigInt
+export	sys	transferableAbortController
+export	sys	transferableAbortSignal
+export	test	after
+export	test	afterEach
+export	test	assert
+export	test	before
+export	test	beforeEach
+export	test	describe
+export	test	expectFailure
+export	test	getTestContext
+export	test	it
+export	test	only
+export	test	run
+export	test	skip
+export	test	snapshot
+export	test	suite
+export	test	test
+export	test	todo
+export	test/reporters	junit
+export	test/reporters	spec
+export	test/reporters	tap
 export	url	URLPattern
-export	url	domainToASCII
-export	url	domainToUnicode
 export	url	fileURLToPathBuffer
 export	util	convertProcessSignalToExitCode
-export	util	debounce
 export	util	diff
 export	util	getCallSites
 export	util	markPromiseAsHandled
 export	util	setTraceSigInt
-export	util	throttle
 export	util	transferableAbortController
 export	util	transferableAbortSignal
 export	util/types	isFloat16Array
@@ -142,6 +167,10 @@ guard	child_process.ts	notSupported("child_process spawnSync stdio beyond fd 2")
 guard	child_process.ts	notSupported("child_process uid / gid options")
 guard	child_process.ts	notSupported("child_process.fork (IPC)")
 guard	child_process.ts	notSupported(`child_process stdio entry ${typeof v === "string" ? JSON.stringify(v) : typeof v}`)
+guard	cluster.ts	__tsn2_unsupported("cluster worker bootstrap (IPC)")
+guard	cluster.ts	__tsn2_unsupported("cluster.Worker (IPC)")
+guard	cluster.ts	__tsn2_unsupported("cluster.disconnect with workers (IPC)")
+guard	cluster.ts	__tsn2_unsupported("cluster.fork (worker IPC)")
 guard	console.ts	__tsn2_unsupported("console.Console (a console over other streams)")
 guard	console.ts	__tsn2_unsupported("console.context")
 guard	console.ts	__tsn2_unsupported("console.createTask")
@@ -199,9 +228,6 @@ guard	http2.ts	__tsn2_unsupported("http2.Http2ServerResponse")
 guard	http2.ts	__tsn2_unsupported("http2.connect")
 guard	http2.ts	__tsn2_unsupported("http2.createSecureServer")
 guard	http2.ts	__tsn2_unsupported("http2.createServer")
-guard	http2.ts	__tsn2_unsupported("http2.getDefaultSettings")
-guard	http2.ts	__tsn2_unsupported("http2.getPackedSettings")
-guard	http2.ts	__tsn2_unsupported("http2.getUnpackedSettings")
 guard	http2.ts	__tsn2_unsupported("http2.performServerHandshake")
 guard	https.ts	__tsn2_unsupported("https.Server")
 guard	https.ts	__tsn2_unsupported("https.createServer")
@@ -391,6 +417,9 @@ guard	process.ts	notYet("report.writeReport")
 guard	process.ts	notYet("stdin reached without the name stdin in the program")
 guard	process.ts	notYet(`${what}(${typeof ev === "string" ? JSON.stringify(ev) : String(ev)})`)
 guard	process.ts	notYet(`getBuiltinModule("${id}") of a built-in module not compiled into the program`)
+guard	repl.ts	__tsn2_unsupported("repl.REPLServer (interactive JavaScript evaluation)")
+guard	repl.ts	__tsn2_unsupported("repl.isValidSyntax (run-time JavaScript parsing)")
+guard	repl.ts	__tsn2_unsupported("repl.start (interactive JavaScript evaluation)")
 guard	sqlite.ts	__tsn2_unsupported("sqlite.DatabaseSync with the option defensive")
 guard	sqlite.ts	__tsn2_unsupported("sqlite.DatabaseSync with the option limits")
 guard	sqlite.ts	__tsn2_unsupported("sqlite.DatabaseSync.aggregate")
@@ -406,8 +435,14 @@ guard	sqlite.ts	__tsn2_unsupported("sqlite.DatabaseSync.serialize")
 guard	sqlite.ts	__tsn2_unsupported("sqlite.DatabaseSync.setAuthorizer")
 guard	sqlite.ts	__tsn2_unsupported("sqlite.backup")
 guard	stream/promises.ts	__tsn2_unsupported("stream.pipeline with a web stream")
+guard	test.ts	__tsn2_unsupported("node:test mock.getter")
+guard	test.ts	__tsn2_unsupported("node:test mock.method")
+guard	test.ts	__tsn2_unsupported("node:test mock.property")
+guard	test.ts	__tsn2_unsupported("node:test mock.setter")
+guard	test.ts	__tsn2_unsupported("node:test mock.timers")
 guard	tls.ts	__tsn2_unsupported("tls.convertALPNProtocols")
 guard	tls.ts	__tsn2_unsupported("tls.getCertificateCompressionAlgorithms")
+guard	trace_events.ts	__tsn2_unsupported("trace_events.Tracing.enable")
 guard	url.ts	__tsn2_unsupported("internationalized domain names in url.parse hosts (" + hostname + ")")
 guard	url.ts	__tsn2_unsupported("url.format with unicode: true of a punycode host")
 guard	url.ts	new Error("v2: fileURLToPath with windows: true not supported yet")
@@ -430,6 +465,9 @@ guard	vm.ts	__tsn2_unsupported("vm.Script.prototype.createCachedData")
 guard	vm.ts	__tsn2_unsupported("vm.compileFunction (run-time JavaScript compilation)")
 guard	vm.ts	__tsn2_unsupported("vm.measureMemory")
 guard	vm.ts	__tsn2_unsupported("vm: code the program did not give as a string literal tsn could compile (run-time JavaScript compilation)")
+guard	wasi.ts	__tsn2_unsupported("wasi descriptor redirection")
+guard	wasi.ts	__tsn2_unsupported("wasi directory preopens")
+guard	wasi.ts	__tsn2_unsupported("wasi.proc_exit with returnOnExit: false")
 guard	worker_threads.ts	__tsn2_unsupported("worker_threads.BroadcastChannel")
 guard	worker_threads.ts	__tsn2_unsupported("worker_threads.Worker")
 guard	worker_threads.ts	__tsn2_unsupported("worker_threads.locks.query")
@@ -438,12 +476,3 @@ guard	worker_threads.ts	__tsn2_unsupported("worker_threads.moveMessagePortToCont
 guard	worker_threads.ts	__tsn2_unsupported("worker_threads.postMessageToThread")
 guard	worker_threads.ts	__tsn2_unsupported("worker_threads.receiveMessageOnPort")
 guard	zlib.ts	__tsn2_unsupported("zlib zstd with the option dictionary")
-module	cluster	missing implementation
-module	inspector/promises	unregistered
-module	punycode	missing implementation
-module	repl	missing implementation
-module	sys	unregistered
-module	test	missing implementation
-module	test/reporters	unregistered
-module	trace_events	unregistered
-module	wasi	missing implementation

@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "tsn"
-version = "0.4.1"
+version = "0.5.3"
 dependencies = [
  "forge",
  "forge-ir",

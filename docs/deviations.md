@@ -1,11 +1,16 @@
 # Deviations from Node's semantics
 
-Every deliberate, observable difference from Node. Each one only changes programs named in its row; `TSN_V2_MODULE_INIT=strict`
-at build time restores Node's behaviour exactly (the corpus's strict results stay the standard of correctness: [design-v2-ir.md](design-v2-ir.md) §10.5).
+This page tracks deliberate differences from Node. The build setting `TSN_V2_MODULE_INIT=strict` disables
+static initialization throughout import cycles. See [design-v2-ir.md](design-v2-ir.md) §10.5.
 
 | id | since | what differs | who can observe it |
 |---|---|---|---|
-| D1 | 2026-12-08 | A module of an import cycle whose top level only defines things is initialized at build time ([design-v2-ir.md](design-v2-ir.md) §10.2). A read of its `let` / `const` / `class` / `export default` binding that Node would reject with `ReferenceError: Cannot access 'x' before initialization` gives the value instead. Bindings declared with `var` (Node: an early read gives `undefined`, no error) keep the module dynamic when anything else uses them. | a program that hits that ReferenceError and catches it, or fails with it |
+| D1 | 2026-12-08 | Pure definitions inside an import cycle can be prepared before their module runs. The compiler now leaves the module dynamic when an earlier initializer may read or write one of the prepared bindings or its initialization flag. | An early lexical read could previously return a value in place of a `ReferenceError`. Report any remaining observable differences as bugs. |
+
+The check uses the earliest initializer that can obtain a function, including callbacks passed on as values.
+A local read before the first assignment also stays dynamic if another function could write the binding.
+This covers `var x; const y = x` when a cyclic import calls a setter before the declaration runs.
+The [proof of the observation rule](../tools/fv/prefix.md) states the assumptions about the graph and the computed image.
 
 D2–D4 (first-use initialization, [design-v2-ir.md](design-v2-ir.md) §10.4) are not implemented.
 

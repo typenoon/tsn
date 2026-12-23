@@ -1,19 +1,19 @@
 //! HIR: dynamic `import("lit")` and `import.meta`.
 //!
 //! `import("lit")`: what it loads is decided at compile time (mod.rs `build`: a built-in module, Node's resolution, or the
-//! checker's module for a TypeScript file's relative specifier). The call returns `Promise.resolve().then(() => { run
-//! the module's not-yet-evaluated graph; return its namespace object })`: the module evaluates in a later job, not
-//! during the call (Node loads it asynchronously), a throw while evaluating rejects the promise, and the result is
+//! checker's module for a TypeScript file's relative specifier). Both literal and computed imports suspend once
+//! before running the module's not-yet-evaluated graph. A throw rejects the promise. On success the result is
 //! the module namespace object (hir_modns.rs). Each module that only dynamic imports load has an "evaluated" module
-//! variable so it runs once. `node:x` naming no built-in module rejects with ERR_UNKNOWN_BUILTIN_MODULE. Refused: a
-//! non-literal specifier, a second (options) argument, a JSON module; a module with top-level await in the graph to run is
+//! variable so it runs once. `node:x` naming no built-in module rejects with ERR_UNKNOWN_BUILTIN_MODULE. Computed
+//! specifiers use the program's module table (computed_import). Refused: a second (options) argument, a JSON module;
+//! a module with top-level await in the graph to run is
 //! not compiled, and the program stops there if the import() runs (npm::Dyn::Refused).
 //!
-//! `import.meta` (Node 24): `url`, `filename`, `dirname` and `import.meta.resolve("literal")`, all compile-time
-//! strings. The module's path is the real path of the file compiled (Node's is the file run; the same when the program
-//! runs where it was compiled, as for CommonJS `__filename`, hir_cjs.rs). `import.meta` as a value (the object itself)
-//! and `import.meta.resolve` of a non-literal are refused.
+//! `import.meta` (Node 24): read-only uses of `url`, `filename`, `dirname` and `main` can be constants.
+//! The path names the source file, while `main` identifies the entry module. Escaping or mutating the
+//! object preserves its identity and properties at runtime. Dynamic resolution uses `node:module`.
 use super::*;
+use tsrs_ast::is_import_meta;
 use crate::{nodelib, npm, resolve};
 
 /// `file:` URL of an absolute POSIX path (Node's pathToFileURL: `%` and the URL path percent-encode set — C0 controls,
@@ -48,6 +48,202 @@ fn e(k: EK) -> HExpr {
     HExpr { k, ty: HTy::Other }
 }
 
+fn assign(var: Var, value: EK) -> HStmt {
+    HStmt::Expr(e(EK::Assign(Place::Var(var), None, Box::new(e(value)))))
+}
+
+pub(super) fn active_id(file: &str) -> DeclId {
+    super::shared::shared_id(file, "module evaluation active")
+}
+
+pub(super) fn has_links(npm: &npm::Modules, m: P<SourceFile>) -> bool {
+    !npm.is_cjs(m) && npm.require_deps.get(&m).is_some_and(|row| !row.is_empty())
+}
+
+pub(super) fn visit_id(file: &str) -> DeclId {
+    super::shared::shared_id(file, "require link visit")
+}
+
+fn link_id(file: &str) -> DeclId {
+    super::shared::shared_id(file, "require link check")
+}
+
+// Linking runs no module bodies. Stop at a module already evaluated
+// (including one with a cached error). Its unvisited descendants are
+// not new links. Evaluate the original plan afterwards so a cached
+// error is replayed only after any earlier siblings have run.
+//
+// Share one check per non-leaf. A fresh private token marks this walk
+// even on cycles and diamonds. At most one empty token per module is
+// retained, with no reference to a caller, an exception or a namespace.
+fn link_check(npm: &npm::Modules, m: P<SourceFile>) -> HFunc {
+    let file = m.file_name();
+    let token = Var::Local(super::shared::shared_id(file, "link token"));
+    let seen = Var::Module(visit_id(file));
+    let state = Var::Module(dyn_flag_id(file));
+    let done = e(EK::Bin(BinOp::StrictNe, Box::new(e(EK::Read(state))), Box::new(e(EK::Undef))));
+    let visited = e(EK::Bin(BinOp::StrictEq, Box::new(e(EK::Read(seen))), Box::new(e(EK::Read(token)))));
+    let mut body = vec![
+        HStmt::If(done, vec![HStmt::Return(None)], vec![]),
+        HStmt::If(visited, vec![HStmt::Return(None)], vec![]),
+        assign(seen, EK::Read(token)),
+    ];
+    for &(child, site) in &npm.require_deps[&m] {
+        let name = child.file_name();
+        let cjs = npm.is_cjs(child);
+        let reject = |test, kind: &str| {
+            let msg = format!("Cannot import {kind}Module {} in a cycle. (from {file})", site.text());
+            HStmt::If(test, vec![HStmt::Return(Some(e(EK::Str(msg))))], vec![])
+        };
+        // The CJS entry runs through an internal ES wrapper in tsn only.
+        if cjs && name != npm.entry {
+            let flag = e(EK::Read(Var::Module(dyn_flag_id(name))));
+            body.push(reject(e(EK::Bin(BinOp::StrictEq, Box::new(flag), Box::new(e(EK::Bool(false))))), ""));
+        }
+        let active = e(EK::Read(Var::Module(active_id(name))));
+        body.push(reject(active, if cjs { "CommonJS " } else { "" }));
+        if has_links(npm, child) {
+            let result = Var::Local(decl_id(file, site));
+            let call = e(EK::Call(Callee::Func(link_id(name)), vec![e(EK::Read(token))]));
+            body.push(HStmt::Let(result, Some(call)));
+            body.push(HStmt::If(e(EK::Read(result)), vec![HStmt::Return(Some(e(EK::Read(result))))], vec![]));
+        }
+    }
+    HFunc { id: link_id(file), kind: FnKind::Method, inst_hint: 0, length: 1, name: "<require link>".into(),
+            params: vec![token], rest: false, body, captures: vec![], gk: GenKind::None }
+}
+
+// Startup uses a list of independent initializer calls. Put the sparse
+// boundaries in that list, never inside a dependency that require() could
+// call earlier as part of a different walk. Startup errors are terminal.
+pub(crate) fn startup_activity(
+    mods: &mut Vec<Module>, inits: &mut Vec<DeclId>, order: &[P<SourceFile>],
+    events: &[crate::module_components::CycleEvent], lib: &mut FxHashSet<DeclId>,
+) {
+    use crate::module_components::CycleEvent::{Commit, Enter};
+    if events.is_empty() { return; }
+    let old = std::mem::take(inits);
+    let mut events = events.iter().peekable();
+    for at in 0..=old.len() {
+        let mut init = Vec::new();
+        while let Some(&&ev) = events.peek() {
+            let (pos, member, enter) = match ev {
+                Enter { at, member } => (at, member, true),
+                Commit { at, member } => (at, member, false),
+            };
+            if pos != at { break; }
+            let active = Var::Module(active_id(order[member].file_name()));
+            init.push(assign(active, EK::Bool(enter)));
+            events.next();
+        }
+        if !init.is_empty() {
+            // A final commit belongs to the entry itself. Preserve its
+            // position and return value even if its body returns early.
+            if at == old.len() {
+                let entry = order[at - 1].file_name();
+                let m = mods.iter_mut().find(|m| m.path == entry).expect("entry module");
+                let body = std::mem::take(&mut m.init);
+                m.init.push(HStmt::Try { body, catch: None, finally: Some(init) });
+                break;
+            }
+            let path = format!("<module evaluation {at}>");
+            let id = init_id(&path);
+            if old.get(at).is_some_and(|next| lib.contains(next)) { lib.insert(id); }
+            inits.push(id);
+            mods.push(Module { path, init, esm: true, ..Default::default() });
+        }
+        if let Some(&id) = old.get(at) { inits.push(id); }
+    }
+    debug_assert!(events.next().is_none());
+}
+
+// Use the async function's own promise for import(), even if user code replaced
+// Promise.resolve or Promise.reject. Await only a primitive: the literal needs one
+// asynchronous turn, and the computed path needs ToString before that turn.
+// The argument expression stays in the caller, outside the rejection boundary.
+fn import_job(id: DeclId, input: Option<(HExpr, Var, Var)>, mut body: Vec<HStmt>) -> EK {
+    let (params, args, start) = match input {
+        Some((arg, param, spec)) => {
+            let path = e(EK::Template(vec![String::new(), String::new()], vec![e(EK::Read(param))]));
+            (vec![param], vec![arg], HStmt::Let(spec, Some(e(EK::Await(Box::new(path))))))
+        }
+        None => (vec![], vec![], HStmt::Expr(e(EK::Await(Box::new(e(EK::Undef)))))),
+    };
+    body.insert(0, start);
+    let job = e(EK::Func(Box::new(HFunc {
+        id, kind: FnKind::Arrow, inst_hint: 0, length: params.len() as u32 | (1 << 25), // async (fn_word)
+        name: String::new(), params, rest: false, body, captures: vec![], gk: super::GenKind::Async,
+    })));
+    EK::Call(Callee::Value(Box::new(job)), args)
+}
+
+// Use the same private [reason] state as tsn2_eval_mods. The reason itself
+// can be undefined, true or false, all of which are ordinary flag states.
+fn replay_failure(flag: Var) -> HStmt {
+    let tag = e(EK::Unary(UnOp::Typeof, Box::new(e(EK::Read(flag)))));
+    let failed = e(EK::Bin(BinOp::StrictEq, Box::new(tag), Box::new(e(EK::Str("object".into())))));
+    let reason = e(EK::Get(Box::new(e(EK::Read(flag))), Key::Expr(Box::new(e(EK::Num(0.0))))));
+    HStmt::If(failed, vec![HStmt::Throw(reason, u32::MAX)], vec![])
+}
+
+// Keep contiguous runs in the compact evaluation table. A local cursor
+// records which entries were actually reached. Checking for a cached failure
+// precedes entering that member, so a replay fails only its pending callers.
+// One handler per plan keeps nesting independent of the size of a cycle.
+fn guarded_eval(steps: &[ModStep], events: &[crate::module_components::CycleEvent], eval: &[P<SourceFile>], npm: &npm::Modules) -> Vec<HStmt> {
+    let file = eval.last().unwrap().file_name();
+    use crate::module_components::CycleEvent::{Commit, Enter};
+    let local = |key| Var::Local(super::shared::shared_id(file, key));
+    let cursor = local("evaluation cursor");
+    let err = local("evaluation error");
+    let saved = local("evaluation failure");
+    let mut body = Vec::new();
+    let mut catch = vec![HStmt::Let(saved, Some(e(EK::Array(vec![e(EK::Read(err))]))))];
+    let mut begin = vec![0; steps.len()];
+    let mut start = 0;
+    for (i, &event) in events.iter().enumerate() {
+        let (Enter { at, member } | Commit { at, member }) = event;
+        if steps[member].kind == ModEvalKind::Once { continue; }
+        if at > start {
+            body.push(HStmt::Expr(e(EK::EvalMods(steps[start..at].to_vec()))));
+            start = at;
+        }
+        let flag = Var::Module(steps[member].flag);
+        let m = eval[member];
+        let active = (npm.require_deps.contains_key(&m) && !npm.is_cjs(m)).then(|| Var::Module(active_id(m.file_name())));
+        let next = i + 1;
+        match event {
+            Enter { .. } => {
+                body.push(replay_failure(flag));
+                if let Some(var) = active { body.push(assign(var, EK::Bool(true))); }
+                begin[member] = next;
+            }
+            Commit { .. } => {
+                let cmp = |op, n: usize| Box::new(e(EK::Bin(op, Box::new(e(EK::Read(cursor))), Box::new(e(EK::Num(n as f64))))));
+                let pending = e(EK::Logical { and: true, a: cmp(BinOp::Ge, begin[member]), b: cmp(BinOp::Lt, next) });
+                let mut unwind = vec![assign(flag, EK::Read(saved))];
+                if let Some(var) = active {
+                    body.push(assign(var, EK::Bool(false)));
+                    unwind.push(assign(var, EK::Bool(false)));
+                }
+                catch.push(HStmt::If(pending, unwind, vec![]));
+                // Nothing can throw between the commits of one component.
+                if at == steps.len() || matches!(events.get(next), Some(Commit { at: end, member: m })
+                    if *end == at && steps[*m].kind != ModEvalKind::Once)
+                {
+                    continue;
+                }
+            }
+        }
+        body.push(assign(cursor, EK::Num(next as f64)));
+    }
+    if start < steps.len() {
+        body.push(HStmt::Expr(e(EK::EvalMods(steps[start..].to_vec()))));
+    }
+    catch.push(HStmt::Throw(e(EK::Read(err)), u32::MAX));
+    vec![HStmt::Let(cursor, Some(e(EK::Num(0.0)))), HStmt::Try { body, catch: Some((Some(err), catch)), finally: None }]
+}
+
 /// `await` outside any function in `f` (top-level await).
 pub(crate) fn has_top_level_await(n: P<Node>) -> bool {
     if matches!(n.kind(), Kind::FunctionDeclaration | Kind::FunctionExpression | Kind::ArrowFunction | Kind::MethodDeclaration | Kind::Constructor | Kind::GetAccessor | Kind::SetAccessor | Kind::ClassDeclaration | Kind::ClassExpression) {
@@ -64,17 +260,13 @@ pub(crate) fn has_top_level_await(n: P<Node>) -> bool {
     found
 }
 
-fn is_import_meta(n: P<Node>) -> bool {
-    n.kind() == Kind::MetaProperty && n.as_meta_property().keyword_token == Kind::ImportKeyword
-}
-
 impl Lower<'_> {
     fn meta_path(&self) -> String {
         let f = self.file.file_name();
         std::fs::canonicalize(f).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| f.to_string())
     }
 
-    /// Expression hook: `import.meta.url` / `.filename` / `.dirname`, `import.meta.resolve("m")`, bare `import.meta`.
+    /// Expression hook for `import.meta`, its constant properties and `import.meta.resolve("m")`.
     pub(super) fn import_meta(&mut self, n: P<Node>) -> Res<Option<EK>> {
         match n.kind() {
             Kind::MetaProperty if is_import_meta(n) && self.npm.meta_object.contains(self.file.file_name()) => self.meta_object(n).map(Some),
@@ -82,13 +274,16 @@ impl Lower<'_> {
             // (the module uses the object itself: its members are ordinary properties)
             Kind::PropertyAccessExpression if self.npm.meta_object.contains(self.file.file_name()) => Ok(None),
             Kind::PropertyAccessExpression if is_import_meta(n.as_property_access_expression().expression) => {
+                let name = n.as_property_access_expression().name.text();
+                if name == "main" && !self.npm.is_cjs(self.file) {
+                    return Ok(Some(EK::Bool(self.file.file_name() == self.npm.entry)));
+                }
                 let path = self.meta_path();
-                Ok(Some(match n.as_property_access_expression().name.text() {
+                Ok(Some(match name {
                     "url" => EK::Str(file_url(&path)),
                     "filename" => EK::Str(path),
                     "dirname" => EK::Str(path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d }).unwrap_or(".").to_string()),
                     "resolve" => return self.err(n, "import.meta.resolve other than called with a string literal"),
-                    // (`main` and anything else: not modelled)
                     other => return self.err(n, &format!("import.meta.{other}")),
                 }))
             }
@@ -97,6 +292,11 @@ impl Lower<'_> {
                 let c = n.as_call_expression();
                 let callee = c.expression;
                 if callee.kind() != Kind::PropertyAccessExpression || !is_import_meta(callee.as_property_access_expression().expression) || callee.as_property_access_expression().name.text() != "resolve" {
+                    return Ok(None);
+                }
+                // An alias may have replaced or deleted the method, even for
+                // a literal argument. Dispatch through the actual object.
+                if self.npm.meta_object.contains(self.file.file_name()) {
                     return Ok(None);
                 }
                 let args = c.arguments.nodes();
@@ -123,22 +323,27 @@ impl Lower<'_> {
     }
 
     /// lower_module: a module in `npm.guarded` runs its body once — `undefined` (not run) → `false` (running) → `true`
-    /// (done) in its "evaluated" flag — whether module order, a require() of an ES module or an import() runs it first.
+    /// (done) or [reason] (failed), whether startup, require() or import() runs it first.
     /// A CommonJS node guards its ES-module evaluation (load + export snapshot).
     pub(super) fn guard_init(&mut self, m: &mut Module) {
         let file = self.file.file_name().to_string();
         if !self.npm.guarded.contains(&file) {
             return;
         }
+        if has_links(&self.npm, self.file) {
+            m.funcs.push(link_check(&self.npm, self.file));
+        }
         let flag = Var::Module(dyn_flag_id(&file));
+        let err = self.tmp(self.file.as_node(), "module initialization error");
         let wrap = |body: &mut Vec<HStmt>| {
-            let mut out = vec![
-                HStmt::If(e(EK::Bin(BinOp::StrictNe, Box::new(e(EK::Read(flag))), Box::new(e(EK::Undef)))), vec![HStmt::Return(None)], vec![]),
-                HStmt::Expr(e(EK::Assign(Place::Var(flag), None, Box::new(e(EK::Bool(false)))))),
+            let started = e(EK::Bin(BinOp::StrictNe, Box::new(e(EK::Read(flag))), Box::new(e(EK::Undef))));
+            let catch = vec![assign(flag, EK::Array(vec![e(EK::Read(err))])), HStmt::Throw(e(EK::Read(err)), u32::MAX)];
+            *body = vec![
+                HStmt::If(started, vec![replay_failure(flag), HStmt::Return(None)], vec![]),
+                assign(flag, EK::Bool(false)),
+                HStmt::Try { body: std::mem::take(body), catch: Some((Some(err), catch)), finally: None },
+                assign(flag, EK::Bool(true)),
             ];
-            out.append(body);
-            out.push(HStmt::Expr(e(EK::Assign(Place::Var(flag), None, Box::new(e(EK::Bool(true)))))));
-            *body = out;
         };
         if self.npm.is_cjs(self.file) {
             let id = super::cjs::esm_id(&file);
@@ -151,7 +356,7 @@ impl Lower<'_> {
     }
 
     /// Run the modules of `eval` that have not run (each once, through its "evaluated" flag), in order.
-    /// Emitted as one data-driven `EK::EvalMods` (rt/tsn2_exc.h `tsn2_eval_mods`) rather than per-module
+    /// Emitted as data-driven `EK::EvalMods` runs (rt/tsn2_exc.h `tsn2_eval_mods`) rather than per-module
     /// try/catch wrapper functions and O(N²) unrolled init calls (docs/REPORT-v2size.md §11).
     fn eval_graph(&mut self, n: P<Node>, what: &str, eval: &[P<SourceFile>]) -> Res<Vec<HStmt>> {
         let mut steps = Vec::with_capacity(eval.len());
@@ -172,14 +377,15 @@ impl Lower<'_> {
         }
         if steps.is_empty() {
             Ok(vec![])
+        } else if let Some(events) = self.npm.cycle_events.get(eval) {
+            Ok(guarded_eval(&steps, events, eval, &self.npm))
         } else {
             Ok(vec![HStmt::Expr(e(EK::EvalMods(steps)))])
         }
     }
 
-    /// `require("lit")` of an ES module in a CommonJS file (Node 22.12+): the module's graph evaluates synchronously
-    /// (the modules not run yet; mod.rs refuses a graph the program also imports statically), and the result is the
-    /// namespace object — or its `"module.exports"` export when it has one (Node's rule).
+    /// Synchronous require(ESM) returns the namespace after evaluating
+    /// dependencies not already initialized by this or another walk.
     pub(super) fn require_esm(&mut self, n: P<Node>, spec: &str) -> Res<EK> {
         let key = (self.file.file_name().to_string(), npm::require_key(spec));
         let (target, eval) = match self.npm.dynamic.get(&key) {
@@ -187,11 +393,34 @@ impl Lower<'_> {
             Some(Err(m)) => return self.err(n, &format!("require(\"{spec}\") of an ES module ({m})")),
             _ => return self.err(n, &format!("require(\"{spec}\") of an ES module (not in the module map)")),
         };
-        let mut body = self.eval_graph(n, &format!("require(\"{spec}\")"), &eval)?;
-        // the module is still evaluating (require() from inside its own graph): Node throws ERR_REQUIRE_CYCLE_MODULE
-        let done = e(EK::Bin(BinOp::StrictNe, Box::new(e(EK::Read(Var::Module(dyn_flag_id(target.file_name()))))), Box::new(e(EK::Bool(true)))));
-        let what = format!("require(\"{spec}\") of an ES module that is still evaluating (a cycle)");
-        body.push(HStmt::If(done, vec![HStmt::Expr(e(EK::Call(Callee::Native("__tsn2_unsupported".into(), 1), vec![e(EK::Str(what))])))], vec![]));
+        let file = target.file_name();
+        let load = self.shared(file, "require evaluation", vec![], |l| {
+            let flag = Var::Module(dyn_flag_id(file));
+            let mut run = vec![
+                replay_failure(flag),
+                HStmt::If(e(EK::Read(flag)), vec![HStmt::Return(None)], vec![]),
+            ];
+            // Fail linking before running any dependency or installing
+            // a failure handler. The caller can catch this and continue.
+            if has_links(&l.npm, target) {
+                let msg = Var::Local(super::shared::shared_id(file, "require link message"));
+                let check = e(EK::Call(Callee::Func(link_id(file)), vec![e(EK::Object(vec![]))]));
+                run.push(HStmt::Let(msg, Some(check)));
+                run.push(HStmt::If(e(EK::Read(msg)), vec![HStmt::Return(Some(e(EK::Read(msg))))], vec![]));
+            }
+            run.extend(l.eval_graph(n, &format!("require(\"{spec}\")"), &eval)?);
+            Ok(run)
+        })?;
+        let active = e(EK::Read(Var::Module(active_id(file))));
+        let direct = format!("Cannot require() ES Module {file} in a cycle. (from {}) \
+            A cycle involving require(esm) is not allowed to maintain invariants mandated by the ECMAScript specification. \
+            Try making at least part of the dependency in the graph lazily loaded.", self.file.file_name());
+        let call = e(EK::Call(Callee::Func(load), vec![]));
+        let result = e(EK::Cond(Box::new(active), Box::new(e(EK::Str(direct))), Box::new(call)));
+        let msg = self.tmp(n, "require cycle");
+        let code = (Key::Name("code".into()), e(EK::Str("ERR_REQUIRE_CYCLE_MODULE".into())));
+        let fail = self.cjs_throw_message(n, e(EK::Read(msg)), vec![code]);
+        let body = vec![HStmt::Let(msg, Some(result)), HStmt::If(e(EK::Read(msg)), vec![HStmt::Expr(e(fail))], vec![])];
         let value = match self.export_of(n, target, "module.exports")? {
             Some(_) => return self.err(n, &format!("require(\"{spec}\") of an ES module exporting \"module.exports\"")),
             None => self.require_ns_value(n, target)?,
@@ -261,6 +490,16 @@ impl Lower<'_> {
         Ok(EK::Block(stmts, Box::new(e(EK::Read(r)))))
     }
 
+    // A resolution failure used to return a rejected promise from the literal import
+    // job. Preserve its two forwarding turns (thenable job, rejection reaction)
+    // for both spellings, without looking up mutable Promise methods. Construct
+    // the error at resolution time and keep it across the suspensions.
+    fn import_failure(&mut self, n: P<Node>, err: HExpr) -> Vec<HStmt> {
+        let reason = self.tmp(n, "import failure");
+        let turn = || HStmt::Expr(e(EK::Await(Box::new(e(EK::Undef)))));
+        vec![HStmt::Let(reason, Some(err)), turn(), turn(), HStmt::Throw(e(EK::Read(reason)), self.loc(n))]
+    }
+
     /// Computed import(), specifier `s` matched no module of the program: when it names a file path that provably does not
     /// exist (an absolute path, `./x` without other dot segments, a `file://` URL; no characters URL escaping would
     /// change), Node's ERR_MODULE_NOT_FOUND (thrown in the job: the promise rejects). Otherwise nothing (the caller stops).
@@ -296,16 +535,13 @@ impl Lower<'_> {
         let err = e(EK::New(Box::new(e(EK::Global("Error".into()))), vec![msg], "Error".into()));
         let props = vec![(Key::Name("code".into()), str_("ERR_MODULE_NOT_FOUND")), (Key::Name("url".into()), bin(BinOp::Add, str_("file://"), rd(p)))];
         let err = e(EK::Call(Callee::Method(Box::new(e(EK::Global("Object".into()))), Key::Name("assign".into())), vec![err, e(EK::Object(props))]));
-        let off = self.loc(n);
-        out.push(HStmt::If(missing, vec![HStmt::Throw(err, off)], vec![]));
+        out.push(HStmt::If(missing, self.import_failure(n, err), vec![]));
         out
     }
 
-    /// `import(expr)` with a specifier computed at run time: `Promise.resolve([expr]).then(job)`; the job converts the value
-    /// to a string (a throw rejects) and, for a built-in module the program has (`fs` / `node:fs`), runs what its
-    /// import runs and returns its namespace object, like a literal import(). Any other specifier would need a module
-    /// loader at run time: the program stops there (explicit, never a wrong value). Not modelled: Node converts the
-    /// specifier to a string during the call, here in the job (observable only through a toString with side effects).
+    /// `import(expr)` calls an async function with the argument's value. Argument evaluation
+    /// stays in the caller (a throw escapes). The function converts that value before its first
+    /// suspension (a throw rejects), then looks up the resulting string in the module table.
     fn computed_import(&mut self, n: P<Node>) -> Res<EK> {
         let arg = self.expr(n.as_call_expression().arguments.nodes()[0])?;
         let at = crate::hir::identity::key(n);
@@ -315,10 +551,10 @@ impl Lower<'_> {
             h.field(crate::hir::id_file(&fname).as_bytes()).field(&at.to_le_bytes()).field(tag);
             DeclId(u64::from_str_radix(&h.hex()[..16], 16).unwrap_or(0))
         };
-        let (id, param, s) = (mk_id(b"<import(expr)>"), Var::Local(mk_id(b"<import(expr) value>")), Var::Local(mk_id(b"<import(expr) specifier>")));
-        // (the value travels in a one-element array: Promise.resolve would adopt a thenable specifier)
-        let value = e(EK::Get(Box::new(e(EK::Read(param))), Key::Expr(Box::new(e(EK::Num(0.0))))));
-        let mut body = vec![HStmt::Let(s, Some(e(EK::Bin(BinOp::Add, Box::new(e(EK::Str(String::new()))), Box::new(value)))))];
+        let id = mk_id(b"<import(expr)>");
+        let param = Var::Local(mk_id(b"<import(expr) value>"));
+        let s = Var::Local(mk_id(b"<import(expr) specifier>"));
+        let mut body = Vec::new();
         // a built-in module of the program: one table (it belongs to the first of them)
         if let Some((_, npm::Dyn::Module { target, .. })) = self.npm.computed.first().cloned() {
             let file = target.file_name().to_string();
@@ -364,9 +600,7 @@ impl Lower<'_> {
         ));
         body.push(HStmt::Expr(e(EK::Call(Callee::Native("__tsn2_unsupported".into(), 1), vec![what]))));
         body.push(HStmt::Return(Some(e(EK::Undef))));
-        let job = e(EK::Func(Box::new(HFunc { id, kind: FnKind::Arrow, inst_hint: 0, length: 1, name: String::new(), params: vec![param], rest: false, body, captures: vec![], gk: super::GenKind::None })));
-        let start = e(EK::Call(Callee::Method(Box::new(e(EK::Global("Promise".into()))), Key::Name("resolve".into())), vec![e(EK::Array(vec![arg]))]));
-        Ok(EK::Call(Callee::Method(Box::new(start), Key::Name("then".into())), vec![job]))
+        Ok(import_job(id, Some((arg, param, s)), body))
     }
 
     /// `import("lit")` (see the module comment).
@@ -393,7 +627,7 @@ impl Lower<'_> {
                 // Node: Error [ERR_UNKNOWN_BUILTIN_MODULE]: No such built-in module: node:x
                 let err = e(EK::New(Box::new(e(EK::Global("Error".into()))), vec![e(EK::Str(format!("No such built-in module: {spec}")))], "Error".into()));
                 let err = e(EK::Call(Callee::Method(Box::new(e(EK::Global("Object".into()))), Key::Name("assign".into())), vec![err, e(EK::Object(vec![(Key::Name("code".into()), e(EK::Str("ERR_UNKNOWN_BUILTIN_MODULE".into())))]))]));
-                vec![HStmt::Return(Some(e(EK::Call(Callee::Method(Box::new(e(EK::Global("Promise".into()))), Key::Name("reject".into())), vec![err]))))]
+                self.import_failure(n, err)
             }
             npm::Dyn::NotFound(path) => {
                 // Node: Error [ERR_MODULE_NOT_FOUND]: Cannot find module '<path>' imported from <importer> { code, url }
@@ -401,7 +635,7 @@ impl Lower<'_> {
                 let err = e(EK::New(Box::new(e(EK::Global("Error".into()))), vec![e(EK::Str(msg))], "Error".into()));
                 let props = vec![(Key::Name("code".into()), e(EK::Str("ERR_MODULE_NOT_FOUND".into()))), (Key::Name("url".into()), e(EK::Str(file_url(&path))))];
                 let err = e(EK::Call(Callee::Method(Box::new(e(EK::Global("Object".into()))), Key::Name("assign".into())), vec![err, e(EK::Object(props))]));
-                vec![HStmt::Return(Some(e(EK::Call(Callee::Method(Box::new(e(EK::Global("Promise".into()))), Key::Name("reject".into())), vec![err]))))]
+                self.import_failure(n, err)
             }
             npm::Dyn::PackageNotFound(name) => {
                 // Node: Error [ERR_MODULE_NOT_FOUND]: Cannot find package '<name>' imported from <importer> { code }
@@ -409,7 +643,7 @@ impl Lower<'_> {
                 let err = e(EK::New(Box::new(e(EK::Global("Error".into()))), vec![e(EK::Str(msg))], "Error".into()));
                 let props = vec![(Key::Name("code".into()), e(EK::Str("ERR_MODULE_NOT_FOUND".into())))];
                 let err = e(EK::Call(Callee::Method(Box::new(e(EK::Global("Object".into()))), Key::Name("assign".into())), vec![err, e(EK::Object(props))]));
-                vec![HStmt::Return(Some(e(EK::Call(Callee::Method(Box::new(e(EK::Global("Promise".into()))), Key::Name("reject".into())), vec![err]))))]
+                self.import_failure(n, err)
             }
             npm::Dyn::Refused(file) => {
                 let what = format!("import(\"{spec}\") of a module graph with top-level await ({file})");
@@ -426,8 +660,6 @@ impl Lower<'_> {
                 vec![HStmt::Return(Some(e(EK::Call(Callee::Func(load), vec![]))))]
             }
         };
-        let job = e(EK::Func(Box::new(HFunc { id, kind: FnKind::Arrow, inst_hint: 0, length: 0, name: String::new(), params: vec![], rest: false, body, captures: vec![], gk: super::GenKind::None })));
-        let start = e(EK::Call(Callee::Method(Box::new(e(EK::Global("Promise".into()))), Key::Name("resolve".into())), vec![]));
-        Ok(EK::Call(Callee::Method(Box::new(start), Key::Name("then".into())), vec![job]))
+        Ok(import_job(id, None, body))
     }
 }

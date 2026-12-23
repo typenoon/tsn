@@ -4,6 +4,9 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+# --graph also bootstraps the edge checker. All drivers keep the same Rust/tsrs core.
+graph_mode=0
+if [[ ${1:-} == --graph ]]; then graph_mode=1; shift; fi
 stage0=${1:-${STAGE0:-target/release/tsn}}
 stage0=$(command -v "$stage0") || { echo "bootstrap: cannot find STAGE0" >&2; exit 2; }
 stage0=$(cd "$(dirname "$stage0")" && pwd)/$(basename "$stage0")
@@ -45,13 +48,78 @@ strip_copy() {
     fi
 }
 
+graph_entry=compiler/ts/graph.ts
+if (( graph_mode )); then
+    unset TSN_MODULE_GRAPH_CHECK TSN_MODULE_GRAPH_DIR
+    python3 -B tools/fv/verify_edge_policy.py
+    python3 -B tools/fv/check_emit_policy.py
+    "$stage0" build --no-cache --backend forge "$graph_entry" -o "$scratch/seed"
+fi
+
+# The Rust core reports success after checking edges, ranks, orders, events, early reads and exit status.
+# Reject a skipped check, an empty graph, or a fallback to a different backend.
+stage_build() {
+    if (( !graph_mode )); then "$@"; return; fi
+    local log="$scratch/check.log" result=0
+    echo "checking $backend with ${graph##*/}: ${1##*/} -> ${!#}" >&2
+    TSN_MODULE_GRAPH_CHECK="$graph" "$@" 2>"$log" || result=$?
+    cat "$log" >&2
+    if (( result )); then return "$result"; fi
+    if [[ $(grep -Ec '^tsn: module graph cross-check passed \(files=[1-9][0-9]*, edges=[1-9][0-9]*\)$' "$log") != 1 ]]; then
+        echo "bootstrap: expected exactly one nonempty module graph check" >&2
+        return 1
+    fi
+    if [[ $(grep -Ec '^tsn: verified module components \(modules=[1-9][0-9]*\)$' "$log") != 1 ]]; then
+        echo "bootstrap: expected exactly one nonempty module partition" >&2
+        return 1
+    fi
+    if [[ $(grep -Ec '^tsn: verified module evaluation order \(plans=[1-9][0-9]*\)$' "$log") != 1 ]]; then
+        echo "bootstrap: expected exactly one evaluation order check" >&2
+        return 1
+    fi
+    if [[ $(grep -Ec '^tsn: verified module evaluation events \(plans=[1-9][0-9]*\)$' "$log") != 1 ]]; then
+        echo "bootstrap: expected exactly one evaluation event check" >&2
+        return 1
+    fi
+    if [[ $(grep -Ec '^tsn: verified early module reads \(exposed=[0-9]+\)$' "$log") != 1 ]]; then
+        echo "bootstrap: expected exactly one early read check" >&2
+        return 1
+    fi
+    if [[ $3 != --emit-c ]]; then grep -Fxq "tsn: linking ($linker backend)" "$log"; fi
+}
+
+# Keep the requested helper path and the driver inputs unchanged. Reusing an
+# executable after a successful check would silently accept the extra row.
+check_cache() {
+    local driver=$1 graph="$scratch/wrapper" log="$scratch/reject.log"
+    cp "$2" "$scratch/native"
+    cat > "$graph" <<'SH'
+#!/bin/sh
+set -e
+here=${0%/*}
+"$here/native" "$@"
+if [ -e "$here/fault" ]; then echo extra; fi
+SH
+    chmod +x "$graph"
+    rm -f "$scratch/fault"
+    stage_build "$driver" build -v "${flags[@]}" "$entry" -o "$scratch/repeat"
+    touch "$scratch/fault"
+    if TSN_MODULE_GRAPH_CHECK="$graph" "$driver" build -v "${flags[@]}" "$entry" -o "$scratch/rejected" 2>"$log"; then
+        echo "bootstrap: accepted a bad graph on a repeated build" >&2
+        return 1
+    fi
+    test ! -e "$scratch/rejected"
+    grep -E 'module graph cross-check: unexpected output after [1-9][0-9]* edges' "$log"
+    echo "PASS $backend rejected a bad graph on a repeated build"
+}
+
 TIMEFORMAT='%3R'
 printf 'backend\tstage\tseconds\tbytes\tstripped_bytes\n' > "$out/timings.tsv"
 build_stage() {
     local backend=$1 stage=$2 compiler=$3 target=$4
     shift 4
     local timer="$out/$backend-$stage.time" stripped="$target"
-    { time "$compiler" build --no-cache -v "$@" "$entry" -o "$target" 2>&3; } 3>&2 2>"$timer"
+    { time stage_build "$compiler" build --no-cache -v "$@" "$entry" -o "$target" 2>&3; } 3>&2 2>"$timer"
     if [[ $backend == forge ]]; then
         stripped="$target.stripped"
         strip_copy "$target" "$stripped"
@@ -78,15 +146,34 @@ for backend in forge release; do
         stages="$out/release"
         flags=(--release --strip)
     fi
+    if (( graph_mode )); then
+        graph="$scratch/seed"
+        linker=C
+        if [[ $backend == forge ]]; then flags=(--backend forge); linker=forge; fi
+    fi
     previous="$stage0"
     for n in 1 2 3; do
         target="$stages/tsn-stage$n"
         build_stage "$backend" "$n" "$previous" "$target" "${flags[@]}"
+        if (( graph_mode )); then
+            stage_build "$target" build --no-cache -v "${flags[@]}" "$graph_entry" -o "$stages/graph$n"
+            graph="$stages/graph$n"
+        fi
         previous="$target"
     done
     for n in 2 3; do
-        "$stages/tsn-stage$n" build --emit-c "$entry" -o "$stages/stage$n.c"
+        if (( graph_mode )); then
+            graph="$stages/graph$n"
+            stage_build "$stages/tsn-stage$n" build --emit-c "$graph_entry" -o "$stages/graph$n.c"
+        fi
+        stage_build "$stages/tsn-stage$n" build --emit-c "$entry" -o "$stages/stage$n.c"
     done
+    if (( graph_mode )); then
+        sha "$stages/graph2" "$stages/graph3" "$stages/graph2.c" "$stages/graph3.c"
+        compare "$backend graph binary" "$stages/graph2" "$stages/graph3"
+        compare "$backend graph emitted C" "$stages/graph2.c" "$stages/graph3.c"
+        check_cache "$stages/tsn-stage3" "$stages/graph3"
+    fi
     sha "$stages/tsn-stage2" "$stages/tsn-stage3" "$stages/stage2.c" "$stages/stage3.c"
     compare "$backend native binary" "$stages/tsn-stage2" "$stages/tsn-stage3"
     compare "$backend emitted C" "$stages/stage2.c" "$stages/stage3.c"
@@ -133,8 +220,13 @@ parity() {
 parity 0 version --version
 parity 0 help --help
 parity 0 run-help run --help
-parity 0 "explain TSN1010" explain TSN1010
-parity 0 "explain TSN2099" explain TSN2099
+# Compare full entries as well as titles, including performance diagnostics.
+"$stage0" explain --list > "$scratch/codes"
+test -s "$scratch/codes"
+while read -r code _; do
+    [[ $code =~ ^TSNP?[0-9]+$ ]] || exit 1
+    parity 0 "explain $code" explain "$code" </dev/null
+done < "$scratch/codes"
 parity 0 "explain --list" explain --list
 parity 2 "explain without code" explain
 parity 0 "report dry run" report --dry-run --title test --category bug

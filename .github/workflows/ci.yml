@@ -75,7 +75,7 @@ jobs:
           cargo --version
           ${CC:-cc} --version
           node --version
-          npm install --no-save --no-audit --no-fund @types/node
+          npm install --no-save --no-audit --no-fund @types/node@24.19.4
 
       - name: Build tsn (with Forge), icu, and net (release)
         run: |
@@ -83,9 +83,40 @@ jobs:
           (cd icu && cargo build --release)
           (cd net && cargo build --release)
 
+      - name: Compare file streams and readline with Node on kqueue
+        if: matrix.target == 'darwin-aarch64'
+        timeout-minutes: 12
+        run: bash tools/node-compat/test.sh v2_node_23_readline_fs_streams v2_node_readstream_eof
+
       - name: Compare ported APIs with Node (Forge and C)
         if: matrix.target == 'linux-x86_64'
-        run: bash tools/node-compat/test.sh
+        run: |
+          export TSN="$PWD/target/release/tsn"
+          node tools/node-compat/probe.mjs --check
+          bash tools/node-compat/test.sh
+          bash tools/test-cts-json.sh
+          bash tools/test-cts-json-identity.sh
+          node tools/node-compat/cts-service/test.mjs
+          node tools/node-compat/cts-service/test.mjs --backend c
+
+      - name: Check TypeScript module resolution and bootstrap fixed points
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          export STAGE0="$PWD/target/release/tsn" TSN_HOME="$PWD" TSN_LIB="$PWD/lib"
+          export TSN_TYPES_NODE="$PWD/node_modules/@types/node" TSN_TYPE_ROOTS="$PWD/node_modules/@types"
+          export TSC="$PWD/tools/node-compat/node_modules/typescript/bin/tsc"
+          # Let the temporary CLI projects find node_modules/@types in a parent directory.
+          export TSN_BOOTSTRAP_DIR="$PWD/target/checked-bootstrap"
+          bash tools/fv/check_edge_policy.sh
+          python3 -B compiler/ts/tests/resolve-diff.py --tsn "$STAGE0"
+          bash tools/test-snapshot.sh
+          bash tools/test-module-graph.sh
+          TSN="$STAGE0" bash tools/test-standard-decorators.sh
+          python3 -B tools/test-decorator-guard.py
+          python3 -B tools/test-decorator-watch.py
+          bash tools/bootstrap-stage1.sh --graph
+          cmp "$TSN_BOOTSTRAP_DIR/stage2.c" "$TSN_BOOTSTRAP_DIR/release/stage2.c"
+          cmp "$TSN_BOOTSTRAP_DIR/graph2.c" "$TSN_BOOTSTRAP_DIR/release/graph2.c"
 
       - name: CLI & native smoke tests (default Forge + --release C)
         run: |

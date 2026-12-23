@@ -216,6 +216,8 @@ impl Rewrite {
             }
             Kind::DeleteExpression if n.expression().is_some_and(|x| x.kind() == Kind::Identifier) => self.refused = true,
             Kind::WithStatement => self.refused = true,
+            // a SyntaxError in Node; reaching code generation, it would fail the program's build (compile.rs)
+            Kind::Decorator => self.refused = true,
             Kind::ReturnStatement if var_top => self.refused = true,
             Kind::MetaProperty | Kind::SuperKeyword if this_top => self.refused = true,
             Kind::CallExpression if n.as_call_expression().expression.kind() == Kind::ImportKeyword => self.refused = true,
@@ -377,7 +379,7 @@ mod tests {
 
     #[test]
     fn refusals() {
-        for c in ["eval('1')", "with (o) x", "return 1", "arguments", "new.target", "import('x')", "1 +", "}", "export {}", "var __tsn_cv", "010", "for (var k = 1 in o);"] {
+        for c in ["eval('1')", "with (o) x", "return 1", "arguments", "new.target", "import('x')", "1 +", "}", "export {}", "var __tsn_cv", "010", "for (var k = 1 in o);", "@d class A {}"] {
             assert!(script(c).is_none(), "{c}");
         }
         assert!(script("function f() { return arguments[0] }").is_some());

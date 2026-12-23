@@ -30,8 +30,9 @@ def build_reference(work, env):
         return re.search(rf"^(?:pub )?fn {name}\b.*?^}}", source, re.M | re.S).group()
 
     builtins = re.search(r"^pub const BUILTINS:.*?^\];", nodelib_source, re.M | re.S).group()
+    prefix_only = re.search(r"^const PREFIX_ONLY:.*?\];", nodelib_source, re.M | re.S).group()
     nodelib = work / "nodelib.rs"
-    nodelib.write_text(builtins + "\n" + function(nodelib_source, "builtin_name") + "\n")
+    nodelib.write_text(builtins + "\n" + prefix_only + "\n" + function(nodelib_source, "builtin_name") + "\n")
     npm = work / "npm.rs"
     npm.write_text("\n\n".join(function(npm_source, name) for name in (
         "is_js_name", "is_ts_name", "is_text_name", "handles", "dir_of",
@@ -356,7 +357,7 @@ def cases(builtins):
         add("names-" + name, "names", name)
     for name in builtins:
         add("builtin-node:" + name, "builtin", spec="node:" + name, want="some\t" + name)
-        want = "none" if name in {"test", "sqlite", "sea"} else "some\t" + name
+        want = "none" if name in {"test", "test/reporters", "sqlite", "sea"} else "some\t" + name
         add("builtin-" + name, "builtin", spec=name, want=want)
     add("builtin-unknown", "builtin", spec="node:unknown", want="none")
     add("require-key", "require-key", spec="dual", want="\0require\0dual")

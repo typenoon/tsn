@@ -26,14 +26,20 @@ pub fn append(c: String, files: &[P<SourceFile>]) -> Res<String> {
     Ok(format!("{c}\n{}\n", units.join("\n")))
 }
 
+/// Keep relative paths relative to the invocation, including for cache lookups.
+/// The executable depends on file contents even when the path list is unchanged.
+pub(crate) fn external_modules() -> Vec<String> {
+    std::env::var("TSN_V2_WASM").unwrap_or_default().split(':').filter(|p| !p.is_empty()).map(str::to_owned).collect()
+}
+
 /// The C of every wasm module in the program's sources and $TSN_V2_WASM: (file name, text).
 pub fn modules(files: &[P<SourceFile>]) -> Res<Vec<(String, String)>> {
     let mut found: Vec<Vec<u8>> = Vec::new();
     for f in files.iter().filter(|f| !nodelib::is_lib_file(**f)) {
         constants(f.text(), &mut found);
     }
-    for p in std::env::var("TSN_V2_WASM").unwrap_or_default().split(':').filter(|p| !p.is_empty()) {
-        let b = std::fs::read(p).map_err(|e| format!("cannot read {p} (TSN_V2_WASM): {e}"))?;
+    for p in external_modules() {
+        let b = std::fs::read(&p).map_err(|e| format!("cannot read {p} (TSN_V2_WASM): {e}"))?;
         if Validator::new().validate_all(&b).is_err() {
             return Err(format!("{p} (TSN_V2_WASM) is not a valid WebAssembly module"));
         }

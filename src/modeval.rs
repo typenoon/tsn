@@ -11,10 +11,10 @@
 //! and function objects are still made by the runtime at startup, before any module init (one store each: the
 //! replacement point for the static string / function-object representation of §10.3 when it lands).
 //!
-//! Modules in an import cycle (another module of the cycle may run first and observe the bindings before Node would have
-//! set them — deviation D1, docs/deviations.md): static only when every binding the init sets is lexical (Node throws a
-//! TDZ error on the early access, so only an error becomes a value; an early read of a `var` gives undefined in Node) or is
-//! used by no other function; never under TSN_V2_MODULE_INIT=strict.
+//! A cyclic module may publish a pure image only when no other code can use a written binding or its
+//! initialization flag by the end of that module's turn. A function can run as early as the first init that
+//! names it, including through other functions. Keep the existing restriction on non-lexical bindings.
+//! Strict mode pins the whole cycle. See tools/fv/prefix.md for the assumptions behind the early-use check.
 //!
 //! What is never static: the entry module; modules whose init some function calls directly (CommonJS loads, `require()` / `import()` of an ES module graph, guarded inits);
 //! top-level-await modules.
@@ -79,7 +79,7 @@ pub type LitOf<'a> = &'a dyn Fn(DeclId, u32) -> Option<Lit>;
 /// The modules of import cycles (the init functions) and what decides whether they may be static.
 #[derive(Default)]
 pub struct Cycles {
-    /// inits that must run (strict mode: every module of a cycle; TSN_V2_STATIC=0: all)
+    /// inits that must run (exposed siblings, cycles in strict mode, all when TSN_V2_STATIC=0)
     pub pinned: FxHashSet<DeclId>,
     /// modules of a cycle that may be static under deviation D1
     pub cyclic: FxHashSet<DeclId>,
@@ -167,20 +167,28 @@ pub fn c_double(n: f64) -> String {
 /// `owner`: the module of each function and module variable; `cycles`: the modules of import cycles;
 /// `typed`: module variables kept unboxed, with their C representation (a static value must fit it).
 pub fn evaluate(funcs: &[mir::Func], inits: &[DeclId], owner: &FxHashMap<DeclId, usize>, cycles: &Cycles, typed: &BTreeMap<DeclId, LTy>, lit: LitOf) -> Image {
-    let byid: FxHashMap<DeclId, &mir::Func> = funcs.iter().map(|f| (f.id, f)).collect();
+    let byid: FxHashMap<DeclId, u32> = funcs.iter().enumerate().map(|(i, f)| (f.id, i as u32)).collect();
     // inits some function calls (CommonJS load, require / import() of an ES module graph): they run where called
     let mut called: FxHashSet<DeclId> = FxHashSet::default();
     // module variables written outside their own module's init: a read elsewhere cannot be folded
     let mut mutable: FxHashSet<DeclId> = FxHashSet::default();
     let init_set: FxHashSet<DeclId> = inits.iter().copied().collect();
-    // module variables used by a function other than their module's init (cycles: an early use of a `var` is observable)
-    let mut used: FxHashSet<DeclId> = FxHashSet::default();
-    for f in funcs {
+    // The final MIR can differ from prediction's input. Reuse its traversal on this graph, with all
+    // initializers still present. Bound an unknown entry point by zero, even if it looks unreachable.
+    let first = (!cycles.cyclic.is_empty()).then(|| crate::predict::first_named(funcs, &byid, inits));
+    let mut used: FxHashMap<DeclId, u32> = FxHashMap::default();
+    for (index, f) in funcs.iter().enumerate() {
+        let at = first.as_ref().map_or(0, |v| v[index]);
+        let at = if at == u32::MAX { 0 } else { at };
+        let mut observe = |d: DeclId| {
+            let time = used.entry(d).or_insert(at);
+            *time = (*time).min(at);
+        };
         for i in f.blocks.iter().flat_map(|b| b.insts.iter()) {
             if let Op::LoadModVar(d) | Op::StoreModVar(d, _) = &i.op
                 && !(init_set.contains(&f.id) && owner.get(&f.id) == owner.get(d))
             {
-                used.insert(*d);
+                observe(*d);
             }
             match &i.op {
                 Op::CallDirect(d, _) | Op::FuncObj(d) | Op::MakeClosure(d, _) if init_set.contains(d) => {
@@ -191,7 +199,7 @@ pub fn evaluate(funcs: &[mir::Func], inits: &[DeclId], owner: &FxHashMap<DeclId,
                         if init_set.contains(&s.func) {
                             called.insert(s.func);
                         }
-                        used.insert(s.flag);
+                        observe(s.flag);
                         mutable.insert(s.flag);
                     }
                 }
@@ -208,7 +216,7 @@ pub fn evaluate(funcs: &[mir::Func], inits: &[DeclId], owner: &FxHashMap<DeclId,
         let skip = if k + 1 == n {
             "(entry module)"
         } else if cycles.pinned.contains(&init) {
-            "(import cycle)"
+            "(runtime initialization required)"
         } else if called.contains(&init) {
             "(init called from code: CommonJS load, require / import() of an ES module graph)"
         } else {
@@ -219,13 +227,21 @@ pub fn evaluate(funcs: &[mir::Func], inits: &[DeclId], owner: &FxHashMap<DeclId,
             img.why_init.insert(init, skip.into());
             continue;
         }
-        let Some(f) = byid.get(&init) else { continue };
+        let Some(&index) = byid.get(&init) else { continue };
+        let f = &funcs[index as usize];
         let mut r = eval_init(f, owner, &img, &mutable, typed, lit);
         if cycles.cyclic.contains(&init)
             && let Ok((vals, _)) = &r
-            && vals.iter().any(|(d, v)| *v != SVal::Undef && !cycles.lexical.contains(d) && used.contains(d))
+            && vals.iter().any(|(d, v)| *v != SVal::Undef && !cycles.lexical.contains(d) && used.contains_key(d))
         {
             r = Err("(import cycle: a binding that is not lexical)".into());
+        }
+        // This also covers a store of undefined. Moving it before an earlier write could undo the reset.
+        if cycles.cyclic.contains(&init)
+            && let Ok((vals, _)) = &r
+            && vals.keys().any(|d| used.get(d).is_some_and(|&at| at as usize <= k))
+        {
+            r = Err("(import cycle: possible early observation)".into());
         }
         match r {
             Ok((vals, heap)) => {
@@ -274,6 +290,7 @@ fn eval_init(f: &mir::Func, owner: &FxHashMap<DeclId, usize>, img: &Image, mutab
                     }
                 })
                 .to_string(),
+                Op::LoadModVar(d) if mutable.contains(d) => "LoadModVar (own binding with possible earlier write)".into(),
                 op => op_name(op),
             })?;
             if let Some(slot) = vals.get_mut(i.dst as usize) {
@@ -505,11 +522,12 @@ fn step(op: &Op, init: DeclId, dst: u32, me: usize, vals: &[Option<SVal>], vars:
         }
         Op::LoadModVar(d) => {
             if owner.get(d) == Some(&me) {
-                // not set yet: undefined, as main's startup store leaves it (v2 does not model a module's own TDZ,
-                // hir_tdz.rs); an unboxed variable starts as 0 instead, so that read is not folded
+                // Before the first local store, an earlier callback might already have written the slot.
+                // Such a slot may never appear in the finished image (e.g. `var x; const y = x`).
+                // An unboxed variable can start as zero, so it too must stay dynamic here.
                 match vars.get(d) {
                     Some(v) => v.clone(),
-                    None if !typed.contains_key(d) => SVal::Undef,
+                    None if !typed.contains_key(d) && !mutable.contains(d) => SVal::Undef,
                     None => return None,
                 }
             } else if !mutable.contains(d) {

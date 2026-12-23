@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "paths": { "@suite/*": ["libs/*/src"] } },
+  "files": ["main.ts"]
+}

@@ -1,0 +1,8 @@
+{
+  "prefix": "/catalog/",
+  "currency": "CNY",
+  "products": [
+    { "slug": "tea", "name": "青茶", "price": 35 },
+    { "slug": "plate", "name": "碟", "price": 12 }
+  ]
+}

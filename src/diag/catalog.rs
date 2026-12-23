@@ -216,7 +216,9 @@ fn translate_prefixed(text: &str, depth: usize) -> Option<(&'static str, String)
 
 /// The code of a message no template matches (by keyword; the original wording goes into a note).
 fn fallback_code(text: &str) -> &'static str {
-    if text.contains("编译器内部错误") || text.contains("internal") {
+    if text == super::check::DECORATOR {
+        "TSN2002"
+    } else if text.contains("编译器内部错误") || text.contains("internal") {
         "TSN9001"
     } else if text.contains("没有替身") || text.contains("第三方包") {
         "TSN2060"

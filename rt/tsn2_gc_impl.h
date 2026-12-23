@@ -403,12 +403,30 @@ static inline char *tsn2_promo_bucket_take(size_t g, size_t *have) {
     }
   return NULL;
 }
-// Dense sequential old-space promotion cursor: drains surplus 32..256 KiB first, then reuses 1..32 KiB
-// and resident bucket holes before carving >=256 KiB or extending hi, keeping old span compact.
+// Prefer an existing 1..4 KiB hole to consuming a larger run for small promotions.
+// Otherwise drain surplus 32..256 KiB first, then reuse 1..32 KiB and bucket holes.
 TSN2_FN char *tsn2_promo_chunk_take(size_t g, size_t *have) {
   size_t want = g > TSN2_PROMO_GRANULES ? g : TSN2_PROMO_GRANULES;
   char *h = NULL;
-  if (tsn2_gc_mid_bytes > (4u << 20)) h = tsn2_bin_take_lim(g, TSN2_MID_LO, TSN2_MID_HI);
+  if (g < TSN2_HOLE_GRANULES / 8) {
+    const uint64_t map = tsn2_gc.bigmap[0];
+    const unsigned stop = tsn2_bin(TSN2_HOLE_GRANULES / 8);
+    const uint64_t low = (1ull << stop) - 1;
+    const uint64_t high = ((1ull << TSN2_MID_LO) - 1) & ~low;
+    // Only change the order when a larger run would otherwise be taken.
+    if ((map & low) && ((map & high) || tsn2_gc_mid_bytes > (4u << 20))) {
+      // Include only bins whose smallest block fits. Leave a partial bin to the usual search.
+      const unsigned first = g <= TSN2_NBUCKET ? 0 : tsn2_bin(g - 1) + 1;
+      const uint64_t fit = map & low & (~0ull << first);
+      if (fit) {
+        // Prefer 2..4 KiB over 1..2 KiB, then take the first fitting bin in that range.
+        const unsigned octave = (63u - (unsigned)__builtin_clzll(fit)) & ~3u;
+        const unsigned bin = octave + (unsigned)__builtin_ctzll(fit >> octave);
+        h = tsn2_bin_unlink(bin, &tsn2_gc.big[bin]);
+      }
+    }
+  }
+  if (!h && tsn2_gc_mid_bytes > (4u << 20)) h = tsn2_bin_take_lim(g, TSN2_MID_LO, TSN2_MID_HI);
   if (!h && g <= TSN2_HOLE_MAX) {
     unsigned b_4k = tsn2_bin(TSN2_HOLE_GRANULES / 8);   // bin 8 (4 KiB)
     if (g < TSN2_NBUCKET) {
@@ -1111,6 +1129,7 @@ TSN2_FN void tsn2_visit_sec_roots(void) {
   if (__start_tsn2_roots) for (TsnV *const *r = __start_tsn2_roots; r < __stop_tsn2_roots; r++) tsn2_visit_v(*r);
   if (__start_tsn2_oroots) for (struct TsnObj2 **const *r = __start_tsn2_oroots; r < __stop_tsn2_oroots; r++) tsn2_visit_p((void **)(void *)*r);
 }
+static inline bool tsn2_gen_frame_done(const void *fr);   // tsn2_async.h
 // Scan conservative (raw non-tagged) words of a CONS or embedded-frame GEN block during minor Phase 1
 TSN2_FN void tsn2_cons_pin_words(void *p, bool mark_live) {
   TsnGcHdr2 *hd = TSN2_HDR(p);
@@ -1123,6 +1142,9 @@ TSN2_FN void tsn2_cons_pin_words(void *p, bool mark_live) {
     uint32_t cap = o->hc->cap;
     void *fr = (void *)(uintptr_t)o->s[cap];
     if (fr == (void *)&o->s[cap + 1]) {
+      // A completed generator never resumes and tsn2_gen_trace ignores its frame.
+      // No raw frame pointer needs pinning before relocation. Keep marking unchanged.
+      if (!mark_live && tsn2_gen_frame_done(fr)) return;
       w = (const TsnV *)fr;
       // nw sits in TsnGFrame2; bound conservatively by remaining words in block
       uint32_t rem = hd->words > (1 + cap + 1) ? hd->words - (1 + cap + 1) : 0;

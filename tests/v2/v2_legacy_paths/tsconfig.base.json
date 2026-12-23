@@ -1,0 +1,6 @@
+{
+  "compilerOptions": {
+    "strict": true, "target": "ES2022", "module": "CommonJS", "moduleResolution": "Node",
+    "experimentalDecorators": true, "noEmit": true, "baseUrl": "./workspace"
+  }
+}

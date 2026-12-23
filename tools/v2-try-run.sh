@@ -60,7 +60,12 @@ for f in t/*; do
   modres='"module": "es2022"'; case $n in *_npm_*) modres='"module": "esnext", "moduleResolution": "bundler"';; esac
   # a directory test may bring declaration files (e.g. the part of @types/node it uses)
   dts=$(cd $d && ls *.d.ts 2>/dev/null | sed 's/.*/, "&"/' | tr -d '\n')
-  echo '{ "compilerOptions": { "strict": true, "target": "es2022", '"$modres"', "noEmit": true, "allowImportingTsExtensions": true'"$types"' }, "files": ["main.ts"'"$dts"'] }' > $d/tsconfig.json
+  # Fixtures testing compiler options supply an explicit project.
+  if [ -f "$d/tsconfig.v2.json" ]; then
+    cp "$d/tsconfig.v2.json" "$d/tsconfig.json"
+  else
+    echo '{ "compilerOptions": { "strict": true, "target": "es2022", '"$modres"', "noEmit": true, "allowImportingTsExtensions": true'"$types"' }, "files": ["main.ts"'"$dts"'] }' > $d/tsconfig.json
+  fi
   if ! (cd $d && TSN_LIB=$OLDPWD/lib TSN_V2=1 TSN_V2_PREDICT_CHECK=1 TSN_V2_OPT="$TOPT" TSN_OUT=out.c TSN_V2_SPLIT=$SPLITV TSN_V2_CACHE=$CACHE $TIMEOUT 300 ../../tsn build tsconfig.json > build.log 2>&1); then echo "FAIL $n (tsn)"; sed -n 1,5p $d/build.log; fail=$((fail+1)); continue; fi
   # the emission cache must not change the output: build again, all functions from the cache
   (cd $d && TSN_LIB=$OLDPWD/lib TSN_V2=1 TSN_V2_OPT="$TOPT" TSN_OUT=out2.c TSN_V2_SPLIT=$SPLITV TSN_V2_CACHE=$CACHE TSN_V2_STATS=1 $TIMEOUT 300 ../../tsn build tsconfig.json > build2.log 2>&1)

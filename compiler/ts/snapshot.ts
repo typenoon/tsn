@@ -41,6 +41,7 @@ export interface Specifier {
   text: string;
   json: boolean;
   textAttribute: boolean;
+  probeSubpath: boolean;
   target: number;
 }
 
@@ -165,14 +166,14 @@ export class Snapshot {
     const kind = this.#word(p + 4);
     const attrs = this.#word(p + 8);
     const target = this.#word(p + 12);
-    check(kind < 4 && attrs < 4 && (kind < 2 || attrs === 0), "specifier flags");
+    check(kind < 4 && attrs < 8 && (kind < 2 || attrs === 0), "specifier flags");
     if (target !== NONE) index(target, this.fileCount);
     const n = this.node(node);
     check(n.kind === STRING || n.kind === TEMPLATE, "specifier literal");
     return {
       node, kind: kind === 0 ? "import" : kind === 1 ? "export" : kind === 2 ? "dynamic" : "require",
       loader: kind === 3 ? "require" : "import", text: this.string(n.text),
-      json: (attrs & 1) !== 0, textAttribute: (attrs & 2) !== 0, target
+      json: (attrs & 1) !== 0, textAttribute: (attrs & 2) !== 0, probeSubpath: (attrs & 4) !== 0, target
     };
   }
 

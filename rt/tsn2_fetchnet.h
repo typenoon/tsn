@@ -23,6 +23,19 @@ extern int tsn_net_poll(TsnNetEvent2 *out);
 extern void tsn_net_free(uint8_t *data, size_t len);
 extern void tsn_net_consumed(uint64_t id, size_t n);
 extern void tsn_net_cancel(uint64_t id);
+extern uint8_t *tsn_net_idna(const char *domain, size_t len, int32_t unicode, size_t *out_len);
+
+// Synchronous conversion for node:url. This only uses the HTTP client's IDNA tables.
+TSN2_FN TsnV __tsn2_net_idna(TsnV domain, TsnV unicode) {
+  size_t len, out_len;
+  char *input = tsn2_node_utf8(domain, &len);
+  uint8_t *out = tsn_net_idna(input, len, tsn2_truthy(unicode), &out_len);
+  free(input);
+  if (!out) return tsn2_node_str("");
+  TsnV result = tsn2_node_from_utf8((const char *)out, out_len);
+  tsn_net_free(out, out_len);
+  return result;
+}
 
 TSN2_VAR TsnNetEvent2 tsn2_netev;  // the current event (its data is Rust's until the next poll)
 

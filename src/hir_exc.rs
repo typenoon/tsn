@@ -26,7 +26,7 @@ pub(super) fn finish_module(l: &mut Lower, m: &mut Module) {
     let path = l.file.file_name().to_string();
     let abs = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().to_string()).unwrap_or(path);
     m.init_async = l.file.as_node().statements().iter().any(|s| has_await(*s));
-    m.esm = l.file.as_node().statements().iter().any(|s| matches!(s.kind(), Kind::ImportDeclaration | Kind::ExportDeclaration | Kind::ExportAssignment) || tsrs_ast::has_syntactic_modifier(*s, tsrs_ast::ModifierFlags::Export));
+    m.esm = crate::npm::has_esm_syntax(l.file);
     // Node runs `.ts` through TypeScript's transform (--experimental-transform-types) and reports error locations through
     // its source map: the file path, not the module URL
     // (a file of the compiler's lib directory: where it is under it, so that the generated C does not name the directory

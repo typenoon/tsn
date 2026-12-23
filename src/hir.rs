@@ -15,11 +15,13 @@ mod node;
 mod npm_link;
 #[path = "hir_cjs.rs"]
 pub mod cjs;
+#[path = "hir_cts.rs"]
+mod cts;
 #[path = "hir_modns.rs"]
 pub mod modns;
 #[path = "hir_meta.rs"]
 mod meta;
-pub(crate) use meta::has_top_level_await;
+pub(crate) use meta::{has_top_level_await, startup_activity};
 pub use meta::file_url as meta_file_url;
 #[path = "hir_tdz.rs"]
 pub mod tdz;
@@ -386,9 +388,10 @@ pub struct Lower<'c> {
     /// declarations that are module variables (top-level let/const/var) of any module of the program
     /// the last link of the chain of a `delete a?.b.c` being lowered: it deletes, and a short-circuit of that chain gives true (hir_flow.rs)
     chain_del: Option<P<Node>>,
-    module_vars: FxHashSet<DeclId>,
+    module_vars: &'c FxHashSet<DeclId>,
+    cts_imports: FxHashMap<P<Node>, cts::Import>,
     /// module-level function declarations of any module of the program
-    module_funcs: FxHashSet<DeclId>,
+    module_funcs: &'c FxHashSet<DeclId>,
     /// locals captured by an inner function (they become cells)
     captured: FxHashSet<DeclId>,
     /// functions owning the `arguments` object some reference uses (hir_args.rs)
@@ -412,7 +415,7 @@ pub struct Lower<'c> {
     /// JavaScript modules' exports by name (hir_npm.rs)
     export_cache: npm_link::ExportCache,
     /// other modules' lexical bindings read through an import cycle (hir_tdz.rs)
-    tdz: FxHashMap<DeclId, tdz::Flag>,
+    tdz: &'c FxHashMap<DeclId, tdz::Flag>,
     /// functions lowered from source, by node (hir_src.rs)
     fsrc: Vec<(DeclId, P<Node>)>,
     /// do this file's types give facts (hir_types.rs; None: not asked yet)
@@ -516,13 +519,15 @@ pub struct Globals {
     pub node: super::nodelib::Lib,
     /// the modules Node's resolution loads (npm packages; src/npm.rs)
     pub npm: std::sync::Arc<super::npm::Modules>,
-    /// the modules in an import cycle, and their lexical bindings' "initialized" flags (hir_tdz.rs)
+    /// Modules exposed to early reads through import cycles and their initialization flags.
     pub cyclic: std::sync::Arc<FxHashSet<String>>,
     pub tdz: FxHashMap<DeclId, tdz::Flag>,
+    /// CommonJS import statement -> exporting module's assignment snapshot.
+    pub(crate) cts_sources: FxHashMap<P<Node>, DeclId>,
 }
 
 /// Add one module's top-level variables and function declarations to `g`; returns its variables in source order.
-pub fn collect_globals(file: P<SourceFile>, g: &mut Globals) -> Vec<DeclId> {
+pub fn collect_globals(c: &mut Checker, file: P<SourceFile>, g: &mut Globals) -> Vec<DeclId> {
     let path = file.file_name();
     let mut vars = Vec::new();
     let assigned = fnvar::assigned(file);
@@ -561,9 +566,14 @@ pub fn collect_globals(file: P<SourceFile>, g: &mut Globals) -> Vec<DeclId> {
                 g.funcs.insert(id);
             }
         }
-        // `export default <expr>` / `export = <expr>`: a module variable identified by the statement itself (an
-        // importer's alias resolves to this declaration); `export default name` is name's own declaration (hir_node.rs)
-        if s.kind() == Kind::ClassDeclaration || ns::ns_global(s) || (s.kind() == Kind::ExportAssignment && !export_default_name(s)) {
+        if s.kind() == Kind::ImportDeclaration && let Some(id) = cts::source(c, g, file, s) {
+            g.cts_sources.insert(s, id);
+            let slot = decl_id(path, s);
+            g.vars.insert(slot);
+            vars.push(slot);
+        }
+        // Export expressions have storage identified by the statement itself.
+        if s.kind() == Kind::ClassDeclaration || ns::ns_global(s) || (s.kind() == Kind::ExportAssignment && export_has_storage(c, s, &g.npm)) {
             let id = decl_id(path, s);
             g.vars.insert(id);
             vars.push(id);
@@ -581,14 +591,26 @@ pub fn collect_globals(file: P<SourceFile>, g: &mut Globals) -> Vec<DeclId> {
     vars
 }
 
+/// Only a real assignment in a .cts implementation defines this snapshot.
+/// A declaration file's export= (possibly inherited through a star) does not.
+fn cts_assignment(file: P<SourceFile>) -> Option<P<Node>> {
+    if file.is_declaration_file() || !file.file_name().ends_with(".cts") {
+        return None;
+    }
+    file.as_node().statements().iter().copied().find(|s| {
+        s.kind() == Kind::ExportAssignment && s.as_export_assignment().is_export_equals()
+    })
+}
+
 /// Lower one module. `g` holds the module-level declarations of the whole program (see collect_globals).
-pub fn lower_module(c: &mut Checker, file: P<SourceFile>, g: &Globals) -> Res<Module> {
+pub fn lower_module(c: &mut Checker, file: P<SourceFile>, g: &Globals, module_vars: Vec<DeclId>) -> Res<Module> {
     let mut l = Lower {
+        cts_imports: Default::default(),
         c,
         file,
-        module_vars: g.vars.clone(),
+        module_vars: &g.vars,
         chain_del: None,
-        module_funcs: g.funcs.clone(),
+        module_funcs: &g.funcs,
         captured: FxHashSet::default(),
         args_users: FxHashMap::default(),
         args_elide: FxHashMap::default(),
@@ -601,16 +623,16 @@ pub fn lower_module(c: &mut Checker, file: P<SourceFile>, g: &Globals) -> Res<Mo
         node: g.node.clone(),
         npm: g.npm.clone(),
         export_cache: Default::default(),
-        tdz: g.tdz.clone(),
+        tdz: &g.tdz,
         fsrc: Vec::new(),
         types: None,
         shared: Default::default(),
         bound: Default::default(),
         vm: crate::vmscripts::is_script_file(file.file_name()),
     };
-    // module variables are storage from the start (functions may read them before their declaration runs: TDZ is not modelled)
-    let mut m = Module { path: file.file_name().to_string(), module_vars: collect_globals(file, &mut Globals { npm: g.npm.clone(), cyclic: g.cyclic.clone(), ..Default::default() }), ..Default::default() };
-    m.lexical = tdz::lexical_ids(file, &g.tdz);
+    // Module variables have storage from the start. Initialization checks use separate flags.
+    let mut m = Module { path: file.file_name().to_string(), module_vars, ..Default::default() };
+    m.lexical = tdz::lexical_ids(file, g);
     let mut stack = vec![init_id(file.file_name())];
     l.scan_captures(file.as_node(), &mut stack);
     // Field initializers are scanned in the constructor, possibly after its body. Forward
@@ -625,8 +647,15 @@ pub fn lower_module(c: &mut Checker, file: P<SourceFile>, g: &Globals) -> Res<Mo
     l.json_imports(&mut m.init)?;
     // the module is the var scope of its top-level statements (hir_vars.rs)
     l.var_cells(file.as_node().statements(), &mut m.init);
-    for &s in file.as_node().statements() {
+    // tsc emits module.exports = expr at the end of the CommonJS body.
+    // ES export default expressions still run at their source position.
+    let mut cts_sites = Vec::new();
+    let last = cts_assignment(file);
+    for s in file.as_node().statements().iter().copied().filter(|s| Some(*s) != last).chain(last) {
         match s.kind() {
+            Kind::ImportDeclaration if let Some(&source) = g.cts_sources.get(&s) => {
+                cts_sites.push((m.init.len(), s, source));
+            }
             // overload signatures and `declare function` (natives) run nothing
             Kind::FunctionDeclaration if s.body().is_none() => {}
             Kind::FunctionDeclaration => {
@@ -639,10 +668,14 @@ pub fn lower_module(c: &mut Checker, file: P<SourceFile>, g: &Globals) -> Res<Mo
                 let mut out = Vec::new();
                 super::collect::recover(super::collect::guard(|| Lower::at(file, s), || l.stmt(s, &mut out)))?;
                 m.init.extend(out);
-                l.tdz_mark(s, &mut m.init);
+                // Variable declarations set each flag as the binding is written.
+                if matches!(s.kind(), Kind::ClassDeclaration | Kind::ExportAssignment) {
+                    l.tdz_mark(l.decl(s), &mut m.init);
+                }
             }
         }
     }
+    l.init_cts_imports(&mut m, cts_sites)?;
     if g.npm.is_cjs(file) {
         m.funcs.extend(l.cjs_funcs()?);
     }
@@ -654,9 +687,45 @@ pub fn lower_module(c: &mut Checker, file: P<SourceFile>, g: &Globals) -> Res<Mo
     Ok(m)
 }
 
-/// `export default name;` (not `export =`): the default export is the declaration `name` refers to.
-fn export_default_name(n: P<Node>) -> bool {
-    n.kind() == Kind::ExportAssignment && n.expression().is_some_and(|e| e.kind() == Kind::Identifier) && !n.as_export_assignment().is_export_equals()
+/// `export default x` evaluates x here, even when it is imported. The checker
+/// follows aliases to determine whether there is a source value. The initializer
+/// still evaluates the original expression so intermediate snapshots are honored.
+/// `export {x as default}` is an ExportDeclaration and keeps its live binding.
+fn export_has_storage(c: &mut Checker, n: P<Node>, npm: &crate::npm::Modules) -> bool {
+    if n.as_export_assignment().is_export_equals() { return true; }
+    let Some(x) = n.expression().filter(|e| e.kind() == Kind::Identifier) else { return true };
+    let Some(mut sym) = c.get_symbol_at_location_exported(x) else { return global_constant(x.text()).is_some() };
+    if node::type_only_alias(c, sym) { return false; }
+    // A type-only import can share its name with a local runtime binding.
+    if node::alias_without_value(sym) {
+        let binding = sym;
+        sym = node::value_target(c, sym);
+        // A .d.ts has no storage, but an import backed by JavaScript can
+        // still supply a value. The expression here owns the snapshot.
+        if sym.flags().intersects(tsrs_ast::SymbolFlags::Value)
+            && vars::value_decl(sym).and_then(tsrs_ast::get_source_file_of_node).is_some_and(|f| f.is_declaration_file())
+            && node::imports_esm(c, npm, binding)
+        {
+            return true;
+        }
+    } else if global_constant(x.text()).is_some() {
+        return true;
+    }
+    // Leave declaration-only bindings (including built-in stubs) to the linker.
+    let Some(d) = vars::value_decl(sym) else { return false };
+    matches!(d.kind(), Kind::VariableDeclaration | Kind::BindingElement | Kind::FunctionDeclaration
+        | Kind::ClassDeclaration | Kind::ExportAssignment | Kind::SourceFile)
+        && vars::has_storage(d)
+        && tsrs_ast::get_source_file_of_node(d).is_some_and(|f| !f.is_declaration_file())
+}
+
+fn global_constant(name: &str) -> Option<EK> {
+    match name {
+        "undefined" => Some(EK::Undef),
+        "NaN" => Some(EK::Num(f64::NAN)),
+        "Infinity" => Some(EK::Num(f64::INFINITY)),
+        _ => None,
+    }
 }
 
 fn is_fn(k: Kind) -> bool {
@@ -947,8 +1016,7 @@ impl<'c> Lower<'c> {
             // imports and export lists run nothing here: bindings resolve to the exporting module's storage, and the
             // driver runs dependencies' init functions first (ESM evaluation order)
             Kind::ImportDeclaration => {}
-            // `export default x`: importers resolve the binding to x's declaration (hir_node.rs, resolve)
-            Kind::ExportAssignment if export_default_name(n) => {}
+            Kind::ExportAssignment if !self.module_vars.contains(&self.decl(n)) => {}
             Kind::ExportAssignment => {
                 let x = n.expression().unwrap();
                 let name = if n.as_export_assignment().is_export_equals() { None } else { Some("default") };
@@ -1063,6 +1131,7 @@ impl<'c> Lower<'c> {
                 continue; // `var x;` stores nothing here: the binding keeps what it has (hir_vars.rs `var_cells`)
             }
             out.push(HStmt::Let(v, init));
+            self.tdz_mark(id, out);
         }
         Ok(())
     }
@@ -1101,6 +1170,9 @@ impl<'c> Lower<'c> {
     fn resolve(&mut self, n: P<Node>) -> Res<Option<DeclId>> {
         if self.vm_free(n).is_some() {
             return Ok(None); // a name of a node:vm script's context (hir_vm.rs)
+        }
+        if let Some((s, _)) = self.cts_binding(n) {
+            return Ok(Some(self.decl(s)));
         }
         if let Some(id) = self.cjs_resolve(n)? {
             return Ok(Some(id));
@@ -1144,7 +1216,7 @@ impl<'c> Lower<'c> {
     fn ts_ns_of(&mut self, e: P<Node>) -> Res<Option<P<SourceFile>>> {
         match e.kind() {
             Kind::Identifier => {
-                if self.is_require_alias(e) || self.is_linked_binding(e) {
+                if self.cts_binding(e).is_some() || self.is_require_alias(e) || self.is_linked_binding(e) {
                     return Ok(None);
                 }
                 let Some(sym) = self.c.get_symbol_at_location_exported(e) else { return Ok(None) };
@@ -1152,12 +1224,21 @@ impl<'c> Lower<'c> {
                     return Ok(None);
                 }
                 let target = self.aliased_symbol(sym);
-                Ok(target
+                let namespace = target
                     .declarations()
                     .iter()
                     .copied()
                     .find(|d| d.kind() == Kind::SourceFile && !d.as_source_file_p().is_declaration_file())
-                    .map(|d| d.as_source_file_p()))
+                    .map(|d| d.as_source_file_p());
+                // The checker follows `export default ns` through to the
+                // namespace. A static member lookup must still read the
+                // snapshot first, including its initialization check.
+                if namespace.is_some() && matches!(self.node_binding(e, sym)?,
+                    Some(node::NodeBinding::Decl(d, _)) if d.kind() == Kind::ExportAssignment)
+                {
+                    return Ok(None);
+                }
+                Ok(namespace)
             }
             Kind::PropertyAccessExpression => {
                 let pa = e.as_property_access_expression();
@@ -1167,7 +1248,7 @@ impl<'c> Lower<'c> {
                 let Some(f) = self.ts_ns_of(pa.expression)? else { return Ok(None) };
                 Ok(match self.export_of(e, f, pa.name.text())? {
                     Some(node::NodeBinding::Namespace(g)) => Some(g),
-                    Some(node::NodeBinding::Decl(d)) if d.kind() == Kind::SourceFile && !d.as_source_file_p().is_declaration_file() => Some(d.as_source_file_p()),
+                    Some(node::NodeBinding::Decl(d, _)) if d.kind() == Kind::SourceFile && !d.as_source_file_p().is_declaration_file() => Some(d.as_source_file_p()),
                     _ => None,
                 })
             }
@@ -1187,11 +1268,12 @@ impl<'c> Lower<'c> {
             return Ok(None);
         }
         let Some(f) = self.ts_ns_of(pa.expression)? else { return Ok(None) };
+        if cts_assignment(f).is_some() { return Ok(None); }
         match self.export_of(n, f, pa.name.text())? {
-            Some(node::NodeBinding::Decl(d)) if d.kind() == Kind::SourceFile && !d.as_source_file_p().is_declaration_file() => {
+            Some(node::NodeBinding::Decl(d, _)) if d.kind() == Kind::SourceFile && !d.as_source_file_p().is_declaration_file() => {
                 self.module_ns_value(n, d.as_source_file_p()).map(Some)
             }
-            Some(node::NodeBinding::Decl(d)) if !tsrs_ast::get_source_file_of_node(d).is_some_and(|x| x.is_declaration_file()) => {
+            Some(node::NodeBinding::Decl(d, _)) if !tsrs_ast::get_source_file_of_node(d).is_some_and(|x| x.is_declaration_file()) => {
                 let id = self.node_decl_id(n, d)?;
                 Ok(Some(if self.module_funcs.contains(&id) { EK::FuncRef(id) } else { self.module_read(n, id) }))
             }
@@ -1212,6 +1294,9 @@ impl<'c> Lower<'c> {
     }
 
     fn expr_untyped(&mut self, n: P<Node>) -> Res<HExpr> {
+        if let Some(k) = self.cts_read(n) {
+            return Ok(self.mk(n, k));
+        }
         if let Some(k) = self.node_expr(n)? {
             return Ok(self.mk(n, k));
         }
@@ -1243,16 +1328,16 @@ impl<'c> Lower<'c> {
             }
             Kind::PropertyAccessExpression | Kind::ElementAccessExpression if let Some(k) = self.const_enum_access(n) => k,
             Kind::Identifier => match n.text() {
-                "undefined" => EK::Undef,
-                "NaN" => EK::Num(f64::NAN),
-                "Infinity" => EK::Num(f64::INFINITY),
                 "arguments" if let Some(k) = self.arguments_ref(n)? => k,
-                // a name of a node:vm script's context (hir_vm.rs)
-                _ if let Some(f) = self.vm_free(n) => self.vm_read(n, f),
+                // a name of a node:vm script's context (hir_vm.rs); `undefined`, `NaN` and `Infinity` stay the constants below
+                name if global_constant(name).is_none() && let Some(f) = self.vm_free(n) => self.vm_read(n, f),
                 _ if let Some((o, k)) = self.ns_ref(n) => EK::Get(Box::new(o), k),
                 _ => match self.resolve(n)? {
                     Some(id) if self.module_funcs.contains(&id) => EK::FuncRef(id),
                     Some(id) => self.module_read(n, id),
+                    // These globals can be shadowed, including by an import
+                    // that is read while evaluating a default export.
+                    None if let Some(k) = global_constant(n.text()) => k,
                     // any other free name is read from the global object at run time too (a ReferenceError there when
                     // it is missing; feature probes `typeof X` read it as a property: hir_lib.rs)
                     None if let Some(k) = self.defined(n)? => k, // TSN_DEFINE
@@ -1485,6 +1570,9 @@ impl<'c> Lower<'c> {
             Kind::Identifier => {
                 if let Some((o, k)) = self.ns_ref(n) {
                     return Ok(Place::Prop(Box::new(o), k));
+                }
+                if self.cts_binding(n).is_some() {
+                    return self.err(n, "an assignment to an imported binding");
                 }
                 if let Some(id) = self.resolve(n)? {
                     if self.module_funcs.contains(&id) {

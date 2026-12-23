@@ -1,5 +1,12 @@
-// node:http2 (v2 built-in module): Node 24's names and constants. Sessions, servers and the settings codec are not in the
-// v2 runtime yet: they say not supported.
+// Node.js v24.22.2 lib/internal/http2/{core,util}.js, settings data only.
+// Copyright Node.js contributors. MIT terms in THIRD_PARTY_NOTICES.md.
+// Session, server and stream APIs remain unsupported.
+import { Buffer } from "./buffer.ts";
+import { emitWarning } from "./process.ts";
+import { isArrayBufferView } from "./util/types.ts";
+import { codedError, codedRangeError, codedTypeError, invalidArgInstance } from "./internal/errors.ts";
+import { validateObject } from "./internal/validators.ts";
+
 declare function __tsn2_unsupported(what: string): never;
 
 export const constants: Record<string, number | string> = Object.freeze(
@@ -74,15 +81,159 @@ export function createServer(...args: unknown[]): never {
 export function createSecureServer(...args: unknown[]): never {
   __tsn2_unsupported("http2.createSecureServer");
 }
-export function getDefaultSettings(): never {
-  __tsn2_unsupported("http2.getDefaultSettings");
+type Settings = {
+  headerTableSize?: number;
+  enablePush?: boolean;
+  initialWindowSize?: number;
+  maxFrameSize?: number;
+  maxConcurrentStreams?: number;
+  maxHeaderSize?: number;
+  maxHeaderListSize?: number;
+  enableConnectProtocol?: boolean;
+  customSettings?: Record<string, number>;
+};
+
+export function getDefaultSettings(): Settings {
+  // A fresh object with a null prototype, in Node's property order.
+  const s: Settings = Object.create(null);
+  s.headerTableSize = 4096;
+  s.enablePush = true;
+  s.initialWindowSize = 65535;
+  s.maxFrameSize = 16384;
+  s.maxConcurrentStreams = 0xffffffff;
+  s.maxHeaderSize = 65535;
+  s.maxHeaderListSize = 65535;
+  s.enableConnectProtocol = false;
+  return s;
 }
-export function getPackedSettings(settings?: unknown): never {
-  __tsn2_unsupported("http2.getPackedSettings");
+
+const maxAdditional = 10;
+function tooManySettings(): never {
+  throw codedError("ERR_HTTP2_TOO_MANY_CUSTOM_SETTINGS", "Number of custom settings exceeds MAX_ADDITIONAL_SETTINGS");
 }
-export function getUnpackedSettings(buf: unknown): never {
-  __tsn2_unsupported("http2.getUnpackedSettings");
+function badSetting(name: string, actual: unknown, min?: number, max?: number): never {
+  const code = "ERR_HTTP2_INVALID_SETTING_VALUE";
+  const message = `Invalid value for setting "${name}": ${actual}`;
+  if (min === undefined) throw Object.assign(codedTypeError(code, message), { actual });
+  throw Object.assign(codedRangeError(code, message), { actual, min, max });
 }
+function range(name: string, value: unknown, min: number, max: number): void {
+  if (value !== undefined && (typeof value !== "number" || value < min || value > max))
+    badSetting(name, value, min, max);
+}
+function validateSettings(s: Settings): void {
+  const custom = s.customSettings;
+  if (custom !== undefined && (custom === null || typeof custom !== "object" || Array.isArray(custom)))
+    throw invalidArgInstance("customSettings", "Number", custom);
+  if (s.customSettings) {
+    const entries = Object.entries(s.customSettings);
+    if (entries.length > maxAdditional) tooManySettings();
+    for (const [id, value] of entries) {
+      range("customSettings:id", Number(id), 0, 0xffff);
+      range("customSettings:value", Number(value), 0, 0xffffffff);
+    }
+  }
+  range("headerTableSize", s.headerTableSize, 0, 0xffffffff);
+  range("initialWindowSize", s.initialWindowSize, 0, 0x7fffffff);
+  range("maxFrameSize", s.maxFrameSize, 16384, 0xffffff);
+  range("maxConcurrentStreams", s.maxConcurrentStreams, 0, 0xffffffff);
+  range("maxHeaderListSize", s.maxHeaderListSize, 0, 0xffffffff);
+  range("maxHeaderSize", s.maxHeaderSize, 0, 0xffffffff);
+  if (s.enablePush !== undefined && typeof s.enablePush !== "boolean")
+    badSetting("enablePush", s.enablePush);
+  if (s.enableConnectProtocol !== undefined && typeof s.enableConnectProtocol !== "boolean")
+    badSetting("enableConnectProtocol", s.enableConnectProtocol);
+}
+
+// Node's custom IDs 1..6 select settingsBuffer indices before packing.
+// The binding emits these in wire ID order, followed by any additional IDs.
+const wireId = [1, 2, 4, 5, 3, 6, 8];
+export function getPackedSettings(settings?: Settings): Buffer | undefined {
+  if (settings !== undefined) {
+    validateObject(settings, "settings");
+    validateSettings(settings);
+  }
+  const s = { ...settings };
+  const known: Record<number, number> = Object.create(null);
+  const extra: number[] = [];
+  if (typeof s.customSettings === "object") {
+    for (const key in s.customSettings) {
+      const value = s.customSettings[key];
+      if (typeof value !== "number") continue;
+      const id = Number(key);
+      if (!(id > 0 && id <= 0xffff)) badSetting("Range Error", id, 0, 0xffff);
+      if (!(value > 0 && value <= 0xffffffff)) badSetting("Range Error", value, 0, 0xffffffff);
+      if (id < wireId.length && Number.isInteger(id)) {
+        known[wireId[id]] = value;
+      } else {
+        let i = 0;
+        while (i < extra.length && extra[i] !== id) i += 2;
+        if (i === extra.length) {
+          if (i === maxAdditional * 2) tooManySettings();
+          extra.push(id >>> 0, value);
+        } else extra[i + 1] = value;
+      }
+    }
+  }
+  if (typeof s.headerTableSize === "number") known[1] = s.headerTableSize;
+  if (typeof s.enablePush === "boolean") known[2] = Number(s.enablePush);
+  if (typeof s.maxConcurrentStreams === "number") known[3] = s.maxConcurrentStreams;
+  if (typeof s.initialWindowSize === "number") known[4] = s.initialWindowSize;
+  if (typeof s.maxFrameSize === "number") known[5] = s.maxFrameSize;
+  if (typeof s.maxHeaderListSize === "number" || typeof s.maxHeaderSize === "number") {
+    if (s.maxHeaderSize !== undefined && s.maxHeaderSize !== s.maxHeaderListSize) {
+      emitWarning("settings.maxHeaderSize overwrite settings.maxHeaderListSize");
+      known[6] = s.maxHeaderSize;
+    } else known[6] = s.maxHeaderListSize!;
+  }
+  if (typeof s.enableConnectProtocol === "boolean") known[8] = Number(s.enableConnectProtocol);
+
+  const pairs: number[] = [];
+  for (const id of [1, 2, 3, 4, 5, 6, 8]) {
+    if (known[id] !== undefined) pairs.push(id, known[id]);
+  }
+  pairs.push(...extra);
+  const buf = Buffer.alloc(pairs.length * 3);
+  for (let i = 0; i < pairs.length; i += 2) {
+    const id = pairs[i], value = pairs[i + 1] >>> 0;
+    // The native packer can reject custom settings after the JS checks.
+    if (((id === 2 || id === 8 || id === 9) && value > 1) ||
+        (id === 4 && value > 0x7fffffff) ||
+        (id === 5 && (value < 16384 || value > 0xffffff))) return undefined;
+    buf.writeUInt16BE(id, i * 3);
+    buf.writeUInt32BE(value, i * 3 + 2);
+  }
+  return buf;
+}
+
+const emptyOptions = Object.create(null);
+export function getUnpackedSettings(buf: any, options: { validate?: boolean } = emptyOptions): Settings {
+  if (!isArrayBufferView(buf) || buf.length === undefined)
+    throw invalidArgInstance("buf", "Buffer or TypedArray", buf);
+  if (buf.length % 6 !== 0)
+    throw codedRangeError("ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH", "Packed settings length must be a multiple of six");
+  const s: Settings = {};
+  // Node's internal/buffer readers operate on elements even for wider views.
+  for (let i = 0; i < buf.length; i += 6) {
+    const id = buf[i] * 256 + buf[i + 1];
+    const value = buf[i + 2] * 0x1000000 + buf[i + 3] * 0x10000 + buf[i + 4] * 256 + buf[i + 5];
+    switch (id) {
+      case 1: s.headerTableSize = value; break;
+      case 2: s.enablePush = value !== 0; break;
+      case 3: s.maxConcurrentStreams = value; break;
+      case 4: s.initialWindowSize = value; break;
+      case 5: s.maxFrameSize = value; break;
+      case 6: s.maxHeaderListSize = s.maxHeaderSize = value; break;
+      case 8: s.enableConnectProtocol = value !== 0; break;
+      default:
+        if (!s.customSettings) s.customSettings = {};
+        s.customSettings[id] = value;
+    }
+  }
+  if (options != null && options.validate) validateSettings(s);
+  return s;
+}
+
 export function performServerHandshake(socket: unknown, options?: unknown): never {
   __tsn2_unsupported("http2.performServerHandshake");
 }

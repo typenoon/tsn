@@ -24,7 +24,12 @@ one() {
   if [ -d $f ]; then cp -r $f/. $d/; [ -d $d/node_modules.pkg ] && mv $d/node_modules.pkg $d/node_modules && find $d/node_modules -depth -type d -name node_modules.pkg -execdir mv {} node_modules \;; else cp $f $d/main.ts; fi
   types=""; case $n in *_node_*) types=', "types": ["node"]';; esac
   modres='"module": "es2022"'; case $n in *_npm_*) modres='"module": "esnext", "moduleResolution": "bundler"';; esac
-  echo '{ "compilerOptions": { "strict": true, "target": "es2022", '"$modres"', "noEmit": true, "allowImportingTsExtensions": true'"$types"' }, "files": ["main.ts"] }' > $d/tsconfig.json
+  # Fixtures testing compiler options supply an explicit project.
+  if [ -f "$d/tsconfig.v2.json" ]; then
+    cp "$d/tsconfig.v2.json" "$d/tsconfig.json"
+  else
+    echo '{ "compilerOptions": { "strict": true, "target": "es2022", '"$modres"', "noEmit": true, "allowImportingTsExtensions": true'"$types"' }, "files": ["main.ts"] }' > $d/tsconfig.json
+  fi
   for k in $(seq 1 $K); do (cd $d && env $DETC_ENV TSN_LIB=$OLDPWD/lib TSN_V2=1 TSN_OUT=o$k.c timeout 300 ../../tsn build tsconfig.json > o$k.log 2>&1); done
   [ -s $d/o1.c ] || { echo "NONE $n"; return; }
   for k in $(seq 2 $K); do if ! cmp -s $d/o1.c $d/o$k.c; then echo "DIFF $n"; diff $d/o1.c $d/o$k.c | head -4 | cut -c1-160; return; fi; done

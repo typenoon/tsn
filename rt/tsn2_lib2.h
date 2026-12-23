@@ -478,6 +478,7 @@ TSN2_NATIVE(tsn2_arr_copywithin) {
   if (fin > from && to < len) {
     uint32_t cnt = fin - from; if (cnt > len - to) cnt = len - to;
     memmove(tsn2_arr_els_v(a) + to, tsn2_arr_els_v(a) + from, sizeof(TsnV) * cnt);
+    tsn2_wb_range(tsn2_arr_els_v(a) + to, cnt);
   }
   return t;
 }

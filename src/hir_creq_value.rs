@@ -24,7 +24,8 @@ impl Lower<'_> {
         let member = n.parent().is_some_and(|p| matches!(p.kind(), Kind::PropertyAccessExpression | Kind::ElementAccessExpression) && p.expression() == Some(n));
         let resolver = self.npm.resolver_value.contains(file) && n.parent().is_some_and(npm::is_resolve_member);
         let probe = n.parent().is_some_and(npm::require_feature_probe);
-        if (member && !resolver && !probe) || !self.npm.require_value.contains(file) {
+        let main = n.parent().is_some_and(|p| p.kind() == Kind::PropertyAccessExpression && p.as_property_access_expression().name.text() == "main");
+        if (member && !resolver && !probe && !main) || !self.npm.require_value.contains(file) {
             return self.err(n, "`require` other than called with a string literal, or used as a value");
         }
         Ok(cjs_id(file, "require"))
@@ -66,8 +67,8 @@ impl Lower<'_> {
         }))
     }
 
-    /// `require.main` / `require.extensions` read in a CommonJS file. main: the entry module's `module` — this file's when
-    /// it is the entry, undefined under an ES module entry (Node sets require.main only when the entry is CommonJS).
+    /// A CJS entry's original loader record is visible to all wrappers, even during initialization.
+    /// For an ES entry, require.main is undefined. An escaped require can have its own property replaced.
     /// extensions: the program's one object with Node's three keys (rt/tsn2_node.h): its loaders stop the program,
     /// and what a library registers in it (handlebars' `.hbs`) is never called, as no file is loaded at run time.
     pub(super) fn require_prop(&mut self, n: P<Node>) -> Res<Option<EK>> {
@@ -81,8 +82,7 @@ impl Lower<'_> {
         let file = self.file.file_name().to_string();
         match pa.name.text() {
             "cache" => self.unsupported_cache(n).map(Some),
-            "main" if file == self.npm.entry => Ok(Some(EK::Read(Var::Module(super::cjs::record_id(self.file, &self.npm))))),
-            "main" if [".ts", ".mts", ".tsx", ".mjs"].iter().any(|x| self.npm.entry.ends_with(x)) => Ok(Some(EK::Undef)),
+            "main" if !self.npm.require_value.contains(&file) => Ok(Some(super::cjs::require_main(&self.npm))),
             "extensions" => Ok(Some(EK::Call(Callee::Native("__tsn2_require_extensions".into(), 0), vec![]))),
             _ => Ok(None),
         }
@@ -151,6 +151,10 @@ impl Lower<'_> {
         let f = func(cjs_id(&file, "require()"), "require", vec![spec], body);
         let mut out = vec![HStmt::Expr(e(EK::Assign(Place::Var(var), None, Box::new(e(EK::Func(Box::new(f)))))))];
         for p in ["resolve", "main", "extensions", "cache"] {
+            if p == "main" {
+                out.push(HStmt::Expr(e(EK::Assign(Place::Prop(Box::new(e(EK::Read(var))), Key::Name(p.into())), None, Box::new(e(super::cjs::require_main(&self.npm)))))));
+                continue;
+            }
             if p == "resolve" && let Some(resolve) = resolver.take() {
                 out.push(HStmt::Expr(e(EK::Assign(Place::Prop(Box::new(e(EK::Read(var))), Key::Name(p.into())), None, Box::new(resolve)))));
                 continue;

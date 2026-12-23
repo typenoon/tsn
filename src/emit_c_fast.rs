@@ -40,6 +40,42 @@ pub struct Plan {
     pub text: String,
 }
 
+fn use_counts(f: &LFunc) -> Vec<usize> {
+    let mut counts = vec![0; f.tys.len()];
+    for v in exc::reads(f) {
+        counts[v as usize] += 1;
+    }
+    counts
+}
+
+/// Collect once, only if the function contains a candidate pair.
+pub(super) struct CopyUses {
+    counts: Vec<usize>,
+    fields: FxHashMap<LVal, Root>,
+}
+
+impl CopyUses {
+    fn new(f: &LFunc) -> Self {
+        let mut fields = FxHashMap::default();
+        for block in &f.blocks {
+            for pair in block.insts.windows(2) {
+                if let LOp::Opt(OOp::InstGet { proven: true, o, slot, k, .. }) = pair[1].op
+                    && k != u32::MAX && pair[0].dst == o && matches!(pair[0].op, LOp::This)
+                {
+                    fields.insert(pair[1].dst, Root::ThisField { slot, key: k });
+                }
+            }
+        }
+        Self { counts: use_counts(f), fields }
+    }
+
+    // A profitability filter only. Even two reads of the same field can
+    // return different views, so the generated code still tests identity.
+    fn same_source(&self, src: LVal, dst: LVal) -> bool {
+        src == dst || self.fields.get(&src).is_some_and(|s| Some(s) == self.fields.get(&dst))
+    }
+}
+
 impl Plan {
     /// the C label of block `t` as a jump target
     pub fn lab(&self, t: u32) -> String {
@@ -58,6 +94,178 @@ impl Plan {
         }
         fallback
     }
+
+    /// Copy one integer element without a round trip through a boxed Number.
+    /// Leave the original pair and both exception checks in place on every miss.
+    pub(super) fn ta_copy(&self, o: &mut String, f: &LFunc, fr: &emit_gc::Frame, b: usize, j: usize, uses: &mut Option<CopyUses>) -> Option<LVal> {
+        let insts = &f.blocks[b].insts;
+        let get = &insts[j];
+        let LOp::Opt(OOp::TaGet(src, k, ek @ 0..=6, 0)) = get.op else { return None };
+        // The only intervening instruction allowed is a lossless widening
+        // of the destination index. Use its already available input below.
+        let next = insts.get(j + 1)?;
+        let wide = match next.op {
+            LOp::Opt(OOp::Conv(LTy::I32, LTy::I64, x)) if matches!(next.exc, LExc::None) => Some(x),
+            _ => None,
+        };
+        let end = j + 1 + wide.is_some() as usize;
+        let set = insts.get(end)?;
+        let LOp::Opt(OOp::TaSet(dst, mut d, val, kind)) = set.op else { return None };
+        if ek != kind || val != get.dst || (j..=end).any(|i| self.side.contains(&(b as u32, i))) {
+            return None;
+        }
+        // Count uses on exception edges and terminators as well. No skipped
+        // SSA definition may be needed after the copy.
+        let info = uses.get_or_insert_with(|| CopyUses::new(f));
+        if !info.same_source(src, dst) {
+            return None;
+        }
+        let counts = &info.counts;
+        if counts[val as usize] != 1 || counts[set.dst as usize] != 0 {
+            return None;
+        }
+        if let Some(x) = wide {
+            if d != next.dst || counts[d as usize] != 1 {
+                return None;
+            }
+            d = x;
+        }
+        let index = |v, name: &str| {
+            let key = fr.v(v);
+            match f.tys[v as usize] {
+                LTy::I32 | LTy::I64 => Some(format!("({name} = {key}, 1)")),
+                LTy::F64 => Some(format!("tsn2p_index_of({key}, &{name})")),
+                _ => None,
+            }
+        };
+        let (read, write) = (index(k, "i_")?, index(d, "j_")?);
+        let (a, z) = (fr.v(src), fr.v(dst));
+        o.push_str("#ifndef TSN2_VERIFY\n  { int64_t i_, j_;\n");
+        // Match ta_get_d / ta_get_i's order so a miss can share the read checks.
+        let _ = writeln!(o, "    if (__builtin_expect({read} && tsn2p_is_ta({a}, {ek}) && (uint64_t)i_ < tsn2_ta({a})->len");
+        let _ = writeln!(o, "        && !tsn2_pend && {a} == {z} && {write} && (uint64_t)j_ < tsn2_ta({a})->len, 1)) {{");
+        let _ = writeln!(o, "      uint8_t *p_ = tsn2_ta_ptr(tsn2_ta({a}));");
+        let _ = writeln!(o, "      tsn2p_tasti(p_, j_, {ek}, tsn2p_tali(p_, i_, {ek})); goto tc{};", set.dst);
+        o.push_str("    }\n  }\n#endif\n");
+        Some(set.dst)
+    }
+}
+
+/// Plan before emission: a jump target need not follow its source in block order.
+#[derive(Default)]
+pub(super) struct StrPairs {
+    pub before: FxHashMap<LVal, String>,
+    pub after: FxHashSet<LVal>,
+}
+
+// (receiver, key, proven string). Accept a generic read only with a boxed double.
+fn pair_elem(op: &LOp, fr: &emit_gc::Frame) -> Option<(LVal, LVal, bool)> {
+    match op {
+        LOp::GetElemV(o, k) if fr.boxed[*k as usize] => Some((*o, *k, false)),
+        LOp::Opt(OOp::StrFn("tsn2p_strelem", LTy::V, o, args))
+            if let [(LTy::F64, k)] = args.as_slice() => Some((*o, *k, true)),
+        _ => None,
+    }
+}
+
+impl Plan {
+    pub(super) fn str_pairs(&self, f: &LFunc, fr: &emit_gc::Frame, cold: &cold::Cold) -> StrPairs {
+        let mut pairs = StrPairs::default();
+        if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, LOp::Opt(OOp::StrFn("tsn2p_strelem", ..))))) {
+            return pairs;
+        }
+        let counts = use_counts(f);
+        let mut incoming = vec![0usize; f.blocks.len()];
+        for b in &f.blocks {
+            for (t, _) in exc::succs(b) {
+                incoming[t as usize] += 1;
+            }
+        }
+        for (start, block) in f.blocks.iter().enumerate() {
+            if !cold.hot(start) {
+                continue;
+            }
+            for (at, left) in block.insts.iter().enumerate() {
+                let Some((a, x, sa)) = pair_elem(&left.op, fr) else { continue };
+                // At most one plain, single-entry jump per step. Check side exits
+                // at terminators too. Never bypass a fast-loop re-entry.
+                let (mut b, mut j) = (start, at);
+                let mut next = || {
+                    if self.side.contains(&(b as u32, j)) {
+                        return None;
+                    }
+                    let block = &f.blocks[b];
+                    if j == block.insts.len() {
+                        let LTerm::Jump(t, args) = &block.term else { return None };
+                        if !args.is_empty() || self.headers.contains(t) || self.last.contains_key(&(b as u32)) {
+                            return None;
+                        }
+                        b = *t as usize;
+                        j = 0;
+                        if b == 0 || b == start || incoming[b] != 1 || !f.blocks[b].params.is_empty() || !cold.hot(b) || self.side.contains(&(*t, 0)) {
+                            return None;
+                        }
+                    }
+                    j += 1;
+                    f.blocks[b].insts.get(j - 1)
+                };
+                let Some((dst, y, z, op)) = str_compare(&mut next, fr, &counts, sa) else { continue };
+                let (a, z) = (fr.v(a), fr.v(z));
+                let x = if sa { fr.v(x).to_string() } else { format!("tsn2_d({})", fr.v(x)) };
+                // cu_fast cannot allocate. It bounds-checks the view, uses the offset
+                // only on a live slice, and rejects unflattened concatenations. Its
+                // charCodeAt semantics require a separate exact-integer check here.
+                let mut code = String::from("#ifndef TSN2_VERIFY\n  { int64_t j_; int32_t l_, r_;\n");
+                let _ = writeln!(code, "    if (__builtin_expect(!tsn2_pend && tsn2_isstr({a}) && tsn2_isstr({z})");
+                let _ = writeln!(code, "        && tsn2p_index_of({x}, &j_) && tsn2p_index_of({y}, &j_)");
+                let _ = writeln!(code, "        && (l_ = tsn2p_cu_fast({a}, {x})) >= 0 && (r_ = tsn2p_cu_fast({z}, {y})) >= 0, 1)) {{");
+                let _ = writeln!(code, "      {} = l_ {op} r_; goto sp{dst};", fr.v(dst));
+                code.push_str("    }\n  }\n#endif\n");
+                pairs.before.insert(left.dst, code);
+                pairs.after.insert(dst);
+            }
+        }
+        pairs
+    }
+}
+
+// Every skipped SSA definition must feed only this chain (including uses on
+// exceptional edges and terminators). Thus the second receiver and index are
+// available before the first read, modulo a literal and its optional boxing.
+fn str_compare<'a>(next: &mut impl FnMut() -> Option<&'a LInst>, fr: &emit_gc::Frame, counts: &[usize], sa: bool) -> Option<(LVal, String, LVal, &'static str)> {
+    let left = next()?;
+    let mut right = next()?;
+    let single = |i: &LInst| counts[i.dst as usize] == 1;
+    let lit = if let LOp::ConstF64(n) = right.op {
+        if !single(right) || !matches!(right.exc, LExc::None) { return None; }
+        let v = right.dst;
+        right = next()?;
+        Some((v, n))
+    } else { None };
+    let boxed = if let LOp::BoxF64(k) = right.op {
+        if !single(right) || !matches!(right.exc, LExc::None) { return None; }
+        let v = right.dst;
+        right = next()?;
+        Some((v, k))
+    } else { None };
+    let (z, key, sz) = pair_elem(&right.op, fr)?;
+    let cmp = next()?;
+    let LOp::VCmp(op @ (BinOp::StrictEq | BinOp::StrictNe), x, y) = cmp.op else { return None };
+    if !(sa || sz) || !single(left) || !single(right) || x != left.dst || y != right.dst || !matches!(cmp.exc, LExc::None) {
+        return None;
+    }
+    let k = match boxed {
+        Some((v, k)) if !sz && key == v => k,
+        Some(_) => return None,
+        None => key,
+    };
+    let index = match lit {
+        Some((v, n)) if v == k => c_double(n),
+        Some(_) => return None,
+        None if sz || boxed.is_some() => fr.v(k).to_string(),
+        None => format!("tsn2_d({})", fr.v(k)),
+    };
+    Some((cmp.dst, index, z, if op == BinOp::StrictEq { "==" } else { "!=" }))
 }
 
 /// What an operation is to a fast copy.
@@ -167,10 +375,17 @@ fn strcc_wide() -> bool {
     *C.get_or_init(|| std::env::var_os("TSN_V2_SPLIT").is_none_or(|d| d.is_empty()) && std::env::var("TSN_V2_STRCC_WIDE").map_or(true, |v| v != "0"))
 }
 /// `c_` = the unit at j_ of s_ (both declared by the caller), else `goto lab`; `ix` gives j_: `j_ = <int>;` already done
-/// (None) or the double to convert (Some). The one-byte read is the first test, as before; a two-byte one comes after it.
-fn cc_read(ix: Option<&str>, lab: &str) -> String {
+/// (None) or the double to convert (Some).
+fn cc_read(ix: Option<&str>, lab: &str, lookup: bool) -> String {
     let pre = ix.map_or(String::new(), |k| format!("j_ = tsn2p_trunc_idx({k}); "));
-    if strcc_wide() {
+    if lookup && strcc_wide() {
+        // Check the view's length even for append buffers. A live slice points straight to a flat string.
+        // Flattening (including at GC) clears the right pointer but can leave the old offset in pad2.
+        format!("{pre}if (__builtin_expect((uint64_t)j_ >= s_->len, 0)) goto {lab}; \
+            if (__builtin_expect(s_->kind == TSN2_SROPE, 0)) {{ \
+            if (s_->pad != TSN2_SLICE || !tsn2_ropep(s_)[1]) goto {lab}; \
+            j_ += s_->pad2; s_ = tsn2_ropep(s_)[0]; }} c_ = tsn2_cu(s_, (uint32_t)j_);")
+    } else if strcc_wide() {
         format!("{pre}if (__builtin_expect((uint64_t)j_ >= s_->len, 0)) goto {lab}; if (__builtin_expect(s_->kind == TSN2_S1, 1)) c_ = (unsigned char)s_->b[j_]; else if (s_->kind == TSN2_S2) c_ = tsn2_s2p(s_)[j_]; else goto {lab};")
     } else {
         format!("{pre}if (__builtin_expect(s_->kind != TSN2_S1 || (uint64_t)j_ >= s_->len, 0)) goto {lab}; c_ = (unsigned char)s_->b[j_];")
@@ -2240,10 +2455,58 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
             }
         }
     }
+    // Keep a checked numeric sum in floating-point form across turns. Otherwise
+    // the tagged backedge can make the C compiler round-trip it through a GPR
+    // on every add. Require a normal entry and explicit edges to the header.
+    let mut sums = Vec::new();
+    if first_read.is_none() && !l.hoist_fields && !l.set.iter().any(|&b| sw.has(b)) {
+        let back: Vec<_> = l.set.iter()
+            .flat_map(|&b| succ(&f.blocks[b as usize].term))
+            .filter_map(|(t, args)| (t == h).then_some(args))
+            .collect();
+        for (n, &q) in hb.params.iter().enumerate() {
+            if f.tys[q as usize] != LTy::V || !tagged.contains(&q) || sh.contains(&q) || l.inv.contains(&q) || interval_bound(q) {
+                continue;
+            }
+            if !back.is_empty() && back.iter().all(|args| {
+                matches!(l.defs.get(&args[n]), Some(LOp::VAdd(a, b)) if *a == q || *b == q)
+            }) {
+                // A tagged + is also used to concatenate strings. Only change
+                // the copy if a number enters the sum or the loop converts
+                // or orders it. This is a cost filter, not a type proof.
+                let related = |x: LVal| {
+                    let x = l.canon(x);
+                    x == q || back.iter().any(|args| args[n] == x)
+                };
+                let numeric_use = l.defs.values().any(|&op| match op {
+                    LOp::ToNumV(x) | LOp::ToNumMixV(x) | LOp::Opt(OOp::ToNumPrim(x)) => related(*x),
+                    LOp::VCmp(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, b) => related(*a) || related(*b),
+                    _ => false,
+                });
+                if !numeric_use && !f.blocks.iter().enumerate()
+                    .filter(|(i, _)| !l.set.contains(&(*i as u32)))
+                    .flat_map(|(_, b)| succ(&b.term))
+                    .any(|(t, args)| t == h && matches!(all_defs.get(&args[n]), Some(LOp::BoxF64(_))))
+                {
+                    continue;
+                }
+                debug_assert!(!sunk.contains(&q));
+                sums.push(q);
+                let _ = writeln!(p.decls, "  double D{g}_{q};");
+                let _ = writeln!(o, "  D{g}_{q} = tsn2_d({});", fr.v(q));
+            }
+        }
+    }
     let mut texts: Vec<(u32, String)> = Vec::new();
     for &b in &l.set {
         let bl = &f.blocks[b as usize];
         let o = &mut String::new();
+        // Restore ordinary values before any header check can exit the copy.
+        if b == h {
+            for q in &sums {
+                let _ = writeln!(o, "  {} = tsn2_numr(D{g}_{q});", fr.v(*q));
+            }
+        }
         if b == h
             && let Some((iv, _)) = &range
         {
@@ -2326,9 +2589,21 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
             {
                 p.side.insert((b, j));
                 let lab = out(format!("s{b}_{j}"), b, j);
+                // Spend the extra slice path only on character-indexed lookups.
+                // A native integer key may be reboxed for a generic access. Look
+                // through that round trip for cost only, keeping all conversions.
+                let lookup = l.defs.values().filter_map(|op| access(op)).any(|(_, key)| {
+                    let k = match l.jleaf(key) {
+                        Some(Err(v)) => v,
+                        _ => l.canon(key),
+                    };
+                    k == i.dst || matches!(l.defs.get(&k),
+                        Some(LOp::Opt(OOp::Conv(LTy::F64, LTy::I32 | LTy::I64, v) | OOp::ToI32(LTy::F64, v)))
+                            if *v == i.dst)
+                });
                 let at = match &kx {
-                    Some(x) => format!("j_ = {x}; {}", cc_read(None, &lab)),
-                    None => cc_read(Some(&fr.v(k)), &lab),
+                    Some(x) => format!("j_ = {x}; {}", cc_read(None, &lab, lookup)),
+                    None => cc_read(Some(&fr.v(k)), &lab, lookup),
                 };
                 let df = if sunk.contains(&i.dst) { String::new() } else { format!(" {} = (double)c_;", fr.v(i.dst)) };
                 let js = if sh.contains(&i.dst) { format!(" J{g}_{} = c_;", i.dst) } else { String::new() };
@@ -2422,7 +2697,11 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
                     let _ = write!(blk, "int64_t j{n}_ = {x}; ");
                 }
                 for (n, (q, _)) in ps.iter().enumerate() {
-                    let _ = write!(blk, "{} = t{n}; ", fr.v(*q));
+                    if t == h && sums.contains(q) {
+                        let _ = write!(blk, "D{g}_{q} = tsn2_d(t{n}); ");
+                    } else {
+                        let _ = write!(blk, "{} = t{n}; ", fr.v(*q));
+                    }
                 }
                 for (n, (q, _)) in xs.iter().enumerate() {
                     let _ = write!(blk, "J{g}_{q} = j{n}_; ");
@@ -2826,7 +3105,7 @@ fn other(f: &LFunc, fr: &emit_gc::Frame, strs: &Strings, i: &LInst, lab: &str, k
         }
         // a flat one-byte string, an index in range
         OOp::StrCharCode(s, k) => {
-            format!("{{ TsnStr2 *s_ = {}({}); int64_t j_; unsigned c_; {} {d} = (double)c_; }}", s1v(), v(s), cc_read(Some(&v(k)), &lab))
+            format!("{{ TsnStr2 *s_ = {}({}); int64_t j_; unsigned c_; {} {d} = (double)c_; }}", s1v(), v(s), cc_read(Some(&v(k)), &lab, false))
         }
         _ => unreachable!(),
     }
@@ -2894,6 +3173,44 @@ mod tests {
             rest_local: false, inst_hint: 0, length: 2, ptys: vec![LTy::V, LTy::I64], rty: LTy::V,
             locals: vec![], shapes: vec![], mods: vec![], hint: None, rcon: None, gk: Default::default(), locs: vec![],
         }
+    }
+
+    #[test]
+    fn sums_restore_tagged_values_at_the_header_and_require_every_back_edge() {
+        use LTy::{Bool, V};
+        let mut f = field_loop(vec![], false);
+        f.ptys[1] = V;
+        f.tys = vec![V, V, V, V, Bool, V, V, Bool, V];
+        let inst = |dst, op| LInst { dst, op, exc: LExc::None, src: 0 };
+        f.blocks = vec![
+            LBlock { params: vec![], insts: vec![inst(0, LOp::Param(0)), inst(1, LOp::Param(1))], term: LTerm::Jump(1, vec![0, 1]) },
+            LBlock { params: vec![2, 3], insts: vec![inst(4, LOp::VCmp(BinOp::Lt, 2, 3))], term: LTerm::Branch(4, 2, vec![], 3, vec![2]) },
+            LBlock { params: vec![], insts: vec![inst(5, LOp::VAdd(2, 3)), inst(6, LOp::VAdd(3, 3)), inst(7, LOp::TruthyV(5))],
+                term: LTerm::Branch(7, 1, vec![5, 6], 1, vec![5, 5]) },
+            LBlock { params: vec![8], insts: vec![], term: LTerm::Return(8) },
+        ];
+        let emit = |f: &LFunc| plan(f, &emit_gc::frame(f), &Strings::default(), &switch::Switches::new(f)).text;
+        let code = emit(&f);
+        assert!(code.find("!tsn2_isnum(v2)").unwrap() < code.find("D1_2 = tsn2_d(v2);").unwrap());
+        assert!(code.contains("f1_1:;\n  v2 = tsn2_numr(D1_2);\n  v3 = tsn2_numr(D1_3);"));
+        assert!(code.contains("TsnV t0 = v2; v8 = t0; } goto b3;"));
+        assert_eq!(code.matches("D1_2 = tsn2_d(t0); D1_3 = tsn2_d(t1);").count(), 2);
+
+        // A tagged + alone can be string concatenation.
+        let mut unknown = f.clone();
+        unknown.blocks[1].insts[0].op = LOp::VCmp(BinOp::Lt, 0, 1);
+        assert!(!emit(&unknown).contains("D1_"));
+        unknown.tys.push(LTy::F64);
+        unknown.blocks[0].insts.insert(0, inst(9, LOp::ConstF64(0.0)));
+        unknown.blocks[0].insts[1].op = LOp::BoxF64(9);
+        let init = emit(&unknown);
+        assert!(init.contains("D1_2") && !init.contains("D1_3"));
+
+        // Both inputs are still numbers, but the second edge resets v2 independently of its old value.
+        f.blocks[2].term = LTerm::Branch(7, 1, vec![5, 6], 1, vec![6, 5]);
+        let reset = emit(&f);
+        assert!(!reset.contains("D1_2"));
+        assert!(reset.contains("v2 = t0; D1_3 = tsn2_d(t1);"));
     }
 
     #[test]
@@ -3068,6 +3385,121 @@ mod tests {
         ] {
             assert!(!sinks(LOp::Opt(op), LTy::F64));
         }
+    }
+
+    #[test]
+    fn string_pair_requires_a_single_use_chain_and_plain_edges() {
+        let mut f = field_loop(vec![], false);
+        f.tys = vec![LTy::V, LTy::F64, LTy::V, LTy::F64, LTy::V, LTy::V, LTy::Bool];
+        f.ptys[1] = LTy::F64;
+        let inst = |dst, op| LInst { dst, op, exc: LExc::None, src: 0 };
+        let read = |key| LOp::Opt(OOp::StrFn("tsn2p_strelem", LTy::V, 0, vec![(LTy::F64, key)]));
+        let jump = |insts, t| LBlock { params: vec![], insts, term: LTerm::Jump(t, vec![]) };
+        // The comparison block precedes the second read in emission order.
+        f.blocks = vec![
+            jump(vec![inst(0, LOp::Param(0)), inst(1, LOp::Param(1))], 1),
+            jump(vec![inst(2, read(1))], 3),
+            jump(vec![inst(6, LOp::VCmp(BinOp::StrictNe, 2, 5))], 1),
+            jump(vec![inst(3, LOp::ConstF64(0.0)), inst(4, LOp::BoxF64(3)), inst(5, LOp::GetElemV(0, 4))], 2),
+        ];
+        let plan = Plan::default();
+        let pairs = |p: &Plan, f: &LFunc| p.str_pairs(f, &emit_gc::frame(f), &cold::Cold::new(f));
+        let code = pairs(&plan, &f);
+        assert!(code.after.contains(&6));
+        assert!(code.before[&2].contains("v6 = l_ != r_; goto sp6;"));
+        assert!(code.before[&2].contains("tsn2p_cu_fast(v0, 0.0)"));
+        for side in [(1, 0), (1, 1), (3, 0), (3, 1), (3, 2), (3, 3), (2, 0)] {
+            let mut p = Plan::default();
+            p.side.insert(side);
+            assert!(pairs(&p, &f).before.is_empty());
+        }
+        let mut header = Plan::default();
+        header.headers.insert(3);
+        assert!(pairs(&header, &f).before.is_empty());
+        let reject = |edit: fn(&mut LFunc)| {
+            let mut g = f.clone();
+            edit(&mut g);
+            assert!(pairs(&plan, &g).before.is_empty());
+        };
+        reject(|g| g.blocks[1].insts[0].exc = LExc::To(3, vec![]));
+        reject(|g| g.blocks[3].insts[2].exc = LExc::To(1, vec![2]));
+        reject(|g| g.blocks[2].term = LTerm::Jump(1, vec![4]));
+        reject(|g| g.blocks[1].term = LTerm::Jump(3, vec![0]));
+        reject(|g| g.blocks[2].term = LTerm::Return(0)); // cold
+        reject(|g| g.blocks[3].insts[0].op = LOp::ToNumV(0));
+        reject(|g| g.blocks[3].insts[1].exc = LExc::Ret);
+        reject(|g| g.blocks[3].insts[2].op = LOp::GetElemV(2, 4));
+        reject(|g| g.blocks[2].insts[0].op = LOp::VCmp(BinOp::LooseEq, 2, 5));
+
+        f.blocks[3].insts.remove(1);
+        f.blocks[3].insts[1].op = read(3);
+        f.blocks[2].insts[0].op = LOp::VCmp(BinOp::StrictEq, 2, 5);
+        assert!(pairs(&plan, &f).before[&2].contains("l_ == r_"));
+        f.blocks[1].insts.insert(0, inst(4, LOp::BoxF64(1)));
+        f.blocks[1].insts[1].op = LOp::GetElemV(0, 4);
+        assert!(pairs(&plan, &f).before[&2].contains("tsn2p_cu_fast(v0, tsn2_d(v4))"));
+        f.blocks[3].insts = vec![inst(5, LOp::GetElemV(0, 4))];
+        assert!(pairs(&plan, &f).before.is_empty());
+    }
+
+    #[test]
+    fn integer_copy_only_for_same_value_or_same_receiver_field() {
+        let eligible = |src: LOp, target| {
+            let f = field_loop(vec![
+                LOp::This, src, LOp::Opt(OOp::TaGet(6, 1, 6, 0)),
+                LOp::Opt(OOp::TaSet(target, 1, 7, 6)),
+            ], false);
+            let mut text = String::new();
+            let hit = Plan::default().ta_copy(&mut text, &f, &emit_gc::frame(&f), 1, 5, &mut None);
+            if hit.is_some() && target == 3 {
+                assert!(text.contains("v6 == v3"));
+            }
+            hit.is_some()
+        };
+        assert!(eligible(field(5, 0), 3));
+        assert!(eligible(field(5, 1), 6));
+        assert!(!eligible(field(5, 1), 3));
+        assert!(!eligible(field(0, 0), 3));
+        assert!(!eligible(field(5, 0), 7));
+        let mut other = field(5, 0);
+        if let LOp::Opt(OOp::InstGet { slot, .. }) = &mut other {
+            *slot = 1;
+        }
+        assert!(!eligible(other, 3));
+    }
+
+    #[test]
+    fn integer_copy_requires_dead_results_and_no_side_entries() {
+        let eligible = |f: &LFunc, side| {
+            let mut plan = Plan::default();
+            plan.side.insert((1, side));
+            plan.ta_copy(&mut String::new(), f, &emit_gc::frame(f), 1, 2, &mut None).is_some()
+        };
+        let store = |k, ek| LOp::Opt(OOp::TaSet(3, k, 4, ek));
+        for ek in 0..=8 {
+            let mut f = field_loop(vec![store(1, ek)], false);
+            assert_eq!(eligible(&f, 4), ek == 6);
+            f.blocks[1].insts[2].op = LOp::Opt(OOp::TaGet(3, 1, ek, 0));
+            assert_eq!(eligible(&f, 4), ek <= 6);
+        }
+        let mut f = field_loop(vec![LOp::Opt(OOp::Conv(LTy::I32, LTy::I64, 0)), store(5, 6)], false);
+        f.ptys[0] = LTy::I32;
+        f.tys[0] = LTy::I32;
+        f.tys[5] = LTy::I64;
+        assert!(eligible(&f, 5));
+        for j in 2..=4 {
+            assert!(!eligible(&f, j));
+        }
+        for v in 4..=6 {
+            f.blocks[1].term = LTerm::Return(v);
+            assert!(!eligible(&f, 5));
+        }
+        f.blocks[1].term = LTerm::Unreachable;
+        f.blocks[1].insts[4].exc = LExc::To(1, vec![4]);
+        assert!(!eligible(&f, 5));
+        f.blocks[1].insts[4].exc = LExc::Ret;
+        f.blocks[1].insts[3].op = LOp::Call(3, 3, vec![]);
+        assert!(!eligible(&f, 5));
     }
 
     #[test]

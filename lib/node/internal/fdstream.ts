@@ -42,7 +42,7 @@ export class FdReadable extends Readable {
   __watch: number = -1;
   // whether to close the descriptor at EOF / destroy (process.stdin's 0 is not closed)
   __closeFd: boolean = true;
-  // a descriptor epoll refuses (a regular file): read from immediates instead of readiness callbacks
+  // Regular files and descriptors refused by epoll use immediates for reads.
   __sync: boolean = false;
   __queued: boolean = false;
   __bytes: number = 0;

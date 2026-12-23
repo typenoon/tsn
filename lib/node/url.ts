@@ -3,7 +3,7 @@
 // url.resolveObject / url.format (both the WHATWG URL form and the legacy UrlObject / string ones). POSIX paths only;
 // percent-escapes are encoded and decoded as UTF-8 bytes (same as Node).
 // Ported from v1's lib/node/url.ts: fileURLToPath takes a string or a URL again (v1 split it in two).
-import { URL, URLSearchParams } from "./internal/url.ts";
+import { URL, URLSearchParams, parseDomain } from "./internal/url.ts";
 import { pathFromFileURL, decodeComponent } from "./internal/file_url.ts";
 import { invalidArgType, codedTypeError, describeReceived } from "./internal/errors.ts";
 import { validateString } from "./internal/validators.ts";
@@ -11,6 +11,16 @@ import { defineGlobal } from "./internal/globals.ts";
 import { parse as querystringParse, stringify as querystringStringify } from "./querystring.ts";
 
 export { URL, URLSearchParams };
+
+export function domainToASCII(domain: string): string {
+  if (arguments.length === 0) throw codedTypeError("ERR_MISSING_ARGS", 'The "domain" argument must be specified');
+  return parseDomain(`${domain}`, false);
+}
+
+export function domainToUnicode(domain: string): string {
+  if (arguments.length === 0) throw codedTypeError("ERR_MISSING_ARGS", 'The "domain" argument must be specified');
+  return parseDomain(`${domain}`, true);
+}
 
 // the globals this module implements (nodelib::GLOBALS) on the global object
 defineGlobal("URL", URL);
@@ -813,8 +823,8 @@ const forbiddenHostChars = /[\0\t\n\r #%/:<>?@[\\\]^|]/;
 // For IPv6, permit '[', ']', and ':'.
 const forbiddenHostCharsIpv6 = /[\0\t\n\r #%/<>?@\\^|]/;
 
-// Node's toASCII (IDNA): an ASCII name is its own result (already lowercased here); a non-ASCII one needs Unicode's IDNA
-// mapping tables, which v2 does not have (internal/url.ts says the same for WHATWG hosts).
+// Legacy url.parse keeps ASCII names (already lowercased here). Only the explicit domain
+// conversion APIs link the IDNA tables.
 function toASCII(hostname: string): string {
   for (let i = 0; i < hostname.length; i++) {
     if (hostname.charCodeAt(i) >= 0x80) __tsn2_unsupported("internationalized domain names in url.parse hosts (" + hostname + ")");
@@ -966,6 +976,7 @@ function formatUrlObject(o: any): string {
 }
 
 export default {
+  domainToASCII, domainToUnicode,
   format: format, Url: Url, parse: parse, resolve: resolve, resolveObject: resolveObject,
   URL: URL, URLSearchParams: URLSearchParams, fileURLToPath: fileURLToPath, pathToFileURL: pathToFileURL, urlToHttpOptions: urlToHttpOptions,
 };

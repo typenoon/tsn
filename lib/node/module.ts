@@ -1,4 +1,4 @@
-// node:module for v2: builtinModules, isBuiltin, createRequire, registerHooks (not supported: it hooks module loading). The
+// node:module for v2: builtinModules, globalPaths, isBuiltin, createRequire, registerHooks (not supported: it hooks module loading). The
 // require it returns resolves (require.resolve follows Node's CommonJS rules: built-ins, relative / absolute files with
 // .js / .json / .node, directories with package.json "main" or index, packages up the node_modules chain with package.json
 // "exports" under the default Node 24 CommonJS conditions) and loads built-in modules and JSON files; loading JavaScript at
@@ -6,22 +6,26 @@
 // `v2: … not supported yet`. Ported from v1 (lib/classes/module.ts, lib/node/module.ts).
 import { statSync, readFileSync, realpathSync } from "./fs.ts";
 import { fileURLToPath, pathToFileURL, URL } from "./url.ts";
-import { getBuiltinModule } from "./process.ts";
+import { cwd, env, execPath, getBuiltinModule } from "./process.ts";
 import { invalidArgType, invalidArgValue, codedError, codedTypeError } from "./internal/errors.ts";
 
 declare function __tsn2_unsupported(what: string): never;
 declare function __tsn2_null_object(): any;
 
-// Node 24's module.builtinModules
-export const builtinModules: string[] = ["_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing",
-  "_http_server", "_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_wrap",
-  "_stream_writable", "_tls_common", "_tls_wrap", "assert", "assert/strict", "async_hooks", "buffer", "child_process",
-  "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises", "domain", "events", "fs",
-  "fs/promises", "http", "http2", "https", "inspector", "inspector/promises", "module", "net", "os", "path", "path/posix",
-  "path/win32", "perf_hooks", "process", "punycode", "querystring", "readline", "readline/promises", "repl", "stream",
+// Generated from node:module by tools/node-compat/registry.mjs.
+export const builtinModules: string[] = [
+  "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server", "_stream_duplex",
+  "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_wrap", "_stream_writable", "_tls_common",
+  "_tls_wrap", "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
+  "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises", "domain", "events", "fs", "fs/promises", "http",
+  "http2", "https", "inspector", "inspector/promises", "module", "net", "os", "path", "path/posix", "path/win32",
+  "perf_hooks", "process", "punycode", "querystring", "readline", "readline/promises", "repl", "stream",
   "stream/consumers", "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls",
-  "trace_events", "tty", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "zlib", "node:sea", "node:sqlite",
-  "node:test", "node:test/reporters"];
+  "trace_events", "tty", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "zlib", "node:sea",
+  "node:sqlite", "node:test", "node:test/reporters",
+];
+
+Object.freeze(builtinModules);
 
 export function isBuiltin(moduleName: string): boolean {
   if (typeof moduleName !== "string") return false;
@@ -52,6 +56,30 @@ function joinPath(a: string, b: string): string {
   }
   return "/" + out.join("/");
 }
+
+// Node 24 Module._initPaths on POSIX. Expose a startup snapshot. NODE_PATH
+// entries are used verbatim, including duplicates and relative paths. Mutating
+// this public array cannot change the statically resolved module graph.
+declare module "module" {
+  export const globalPaths: string[];
+}
+
+function initGlobalPaths(): string[] {
+  const paths: string[] = [];
+  if (env.NODE_PATH) {
+    for (const dir of env.NODE_PATH.split(":")) {
+      if (dir !== "") paths.push(dir);
+    }
+  }
+  const home = env.HOME;
+  if (home) {
+    const base = home.startsWith("/") ? home : joinPath(cwd(), home);
+    paths.push(joinPath(base, ".node_modules"), joinPath(base, ".node_libraries"));
+  }
+  paths.push(joinPath(dirOf(dirOf(execPath)), "lib/node"));
+  return paths;
+}
+export const globalPaths: string[] = initGlobalPaths();
 
 // 1 regular file, 2 directory, 0 neither
 function kind(p: string): number {
@@ -330,4 +358,4 @@ export function registerHooks(...args: unknown[]): never {
   __tsn2_unsupported("module.registerHooks");
 }
 
-export default { builtinModules: builtinModules, isBuiltin: isBuiltin, createRequire: createRequire, registerHooks: registerHooks };
+export default { builtinModules: builtinModules, globalPaths: globalPaths, isBuiltin: isBuiltin, createRequire: createRequire, registerHooks: registerHooks };

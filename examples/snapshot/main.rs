@@ -14,6 +14,14 @@ pub mod npm;
 #[path = "../../src/resolve.rs"]
 pub mod resolve;
 
+// This example snapshots the original tsrs program. It never lowers decorators
+// to JavaScript, so npm has no generated local imports to remap here.
+mod decorators {
+    pub fn local_import(_from: &str, _spec: &str) -> Option<&'static str> {
+        None
+    }
+}
+
 struct Host {
     fs: Arc<dyn FS>,
     cwd: String,

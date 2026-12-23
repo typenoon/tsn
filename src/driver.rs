@@ -365,7 +365,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 /// The options part of the fingerprint: tsconfig text (and the base it extends), driver options, TSN_* environment.
-fn options_key(o: &Opts, config: &Path) -> String {
+fn options_key(o: &Opts, config: &Path, watched: &mut Vec<PathBuf>) -> String {
     let mut h = Fnv::new();
     let mut c = Some(config.to_path_buf());
     // the tsconfig and the chain it extends (only the generated one and its base: deeper `extends` chains are hashed by text too when
@@ -389,6 +389,7 @@ fn options_key(o: &Opts, config: &Path) -> String {
                 }
             }
         }
+        if o.watch { watched.push(p); }
         n += 1;
     }
     for f in &o.cc_flags {
@@ -405,10 +406,23 @@ fn options_key(o: &Opts, config: &Path) -> String {
     h.hex()
 }
 
-// A generated module is valid only while no file resides at its virtual path.
-// Normal dependency paths are absolute. Keep this format in sync with compiler/ts/cache.ts.
+// Generated modules and CommonJS fallbacks rely on higher-priority paths staying absent.
+// Source paths are absolute. Explicit Wasm inputs may also be relative. Keep this format in sync with compiler/ts/cache.ts.
 fn absent_file(dep: &Path) -> Option<&Path> {
     dep.to_str()?.strip_prefix("!absent:").map(Path::new)
+}
+
+// Config lookup can skip a directory before trying the same name with .json.
+// Only its kind matters here. Directory contents have separate dependencies.
+fn directory_dep(dep: &Path) -> Option<&Path> {
+    dep.to_str()?.strip_prefix("!dir:").map(Path::new)
+}
+
+// LOAD_AS_FILE can find a symlink with an appended extension. The target's
+// extension decides the loader, and its real path determines JSON identity.
+// An identical JS sibling can become a conflicting symlink after decorator emit.
+fn path_sensitive(name: &str) -> bool {
+    name.ends_with(".json") || name.ends_with(".json.node") || crate::npm::is_js_name(name)
 }
 
 /// The fingerprint of a program: version + options + the content of every dependency (None if a dependency is gone).
@@ -421,8 +435,22 @@ fn fingerprint(version: &str, options: &str, deps: &[PathBuf]) -> Option<String>
             h.field(d.to_string_lossy().as_bytes());
             continue;
         }
+        if let Some(path) = directory_dep(d) {
+            if !path.is_dir() { return None; }
+            h.field(d.to_string_lossy().as_bytes());
+            continue;
+        }
         let text = std::fs::read(d).ok()?;
-        h.field(d.to_string_lossy().as_bytes()).field(hash_bytes(&text).as_bytes());
+        let name = d.to_string_lossy();
+        h.field(name.as_bytes()).field(hash_bytes(&text).as_bytes());
+        // Equal bytes can name different modules after a link is retargeted.
+        // Match compiler/ts/cache.ts, including symlinks in parent directories.
+        if path_sensitive(&name) {
+            let target = d.canonicalize().ok()?;
+            if target != *d {
+                h.field(b"json-realpath").field(target.as_os_str().as_encoded_bytes());
+            }
+        }
     }
     Some(h.hex())
 }
@@ -438,6 +466,7 @@ fn read_deps(path: &Path) -> Option<Vec<PathBuf>> {
 struct Ctx {
     home: PathBuf,
     config: PathBuf,
+    watched_configs: Vec<PathBuf>,
     version: String,
     options: String,
     /// cache/run/<key>.deps: the dependency list of the last successful build of this project with these options
@@ -452,10 +481,11 @@ fn ctx(o: &Opts) -> Result<Ctx, String> {
 }
 
 fn cache_context(o: &Opts, home: PathBuf, config: PathBuf, version: String) -> Ctx {
-    let options = options_key(o, &config);
+    let mut watched_configs = Vec::new();
+    let options = options_key(o, &config, &mut watched_configs);
     let key = Fnv::new().field(config.to_string_lossy().as_bytes()).field(version.as_bytes()).field(options.as_bytes()).hex();
     let manifest = cache_dir().join("run").join(format!("{key}.deps"));
-    Ctx { home, config, version, options, manifest }
+    Ctx { home, config, watched_configs, version, options, manifest }
 }
 
 /// The cached executable for the current sources, if any.
@@ -724,6 +754,7 @@ fn store(o: &Opts, c: &Ctx, tmp: &Path, prog: PathBuf, deps: Vec<PathBuf>, libs:
     let cache = cache_dir();
     let changed = deps.iter().any(|d| {
         if let Some(path) = absent_file(d) { return path.exists(); }
+        if let Some(path) = directory_dep(d) { return !path.is_dir(); }
         std::fs::metadata(d).and_then(|m| m.modified()).map(|t| t > started).unwrap_or(true)
     });
     if o.cache && !changed && let Some(fp) = fingerprint(&c.version, &c.options, &deps) {
@@ -867,7 +898,7 @@ pub fn main(args: &[String]) -> i32 {
         };
     }
     if o.watch {
-        return watch(&o, &c);
+        return watch(&o, c);
     }
     match obtain(&o, &c) {
         Ok(b) => {
@@ -908,13 +939,21 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-/// size + mtime of every watched file (a missing file counts as a state too).
-fn snapshot(files: &[PathBuf]) -> Vec<Option<(u64, SystemTime)>> {
-    files.iter().map(|f| std::fs::metadata(absent_file(f).unwrap_or(f)).ok().and_then(|m| Some((m.len(), m.modified().ok()?)))).collect()
+/// A symlink can change identity without a size or mtime change.
+fn snapshot(files: &[PathBuf]) -> Vec<Option<(u64, SystemTime, Option<PathBuf>)>> {
+    files.iter().map(|f| {
+        if let Some(path) = directory_dep(f) {
+            return path.is_dir().then_some((0, SystemTime::UNIX_EPOCH, None));
+        }
+        let path = absent_file(f).unwrap_or(f);
+        let m = std::fs::metadata(path).ok()?;
+        let target = if path_sensitive(&path.to_string_lossy()) { path.canonicalize().ok() } else { None };
+        Some((m.len(), m.modified().ok()?, target))
+    }).collect()
 }
 
 /// `tsn run --watch`: build and run; when a source file changes, stop the program (SIGTERM, then SIGKILL after 2 s), rebuild, rerun.
-fn watch(o: &Opts, c: &Ctx) -> i32 {
+fn watch(o: &Opts, mut c: Ctx) -> i32 {
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     let note = |s: &str| {
         if tty {
@@ -925,9 +964,10 @@ fn watch(o: &Opts, c: &Ctx) -> i32 {
     };
     loop {
         // the project file itself and the entry are always watched (even when the compiler failed before listing anything)
-        let mut files: Vec<PathBuf> = vec![c.config.clone(), abs(&o.project)];
+        let mut files = std::mem::take(&mut c.watched_configs);
+        files.push(abs(&o.project));
         let mut child = None;
-        match obtain(o, c) {
+        match obtain(o, &c) {
             Ok(b) => {
                 files.extend(b.deps);
                 match Command::new(&b.exe).args(&o.prog_args).spawn() {
@@ -971,6 +1011,10 @@ fn watch(o: &Opts, c: &Ctx) -> i32 {
             let _ = ch.kill();
             let _ = ch.wait();
         }
+        // The source may be unchanged when compiler options change. Refresh
+        // both the generated entry config and the key used by obtain().
+        let config = project_config(&o.project).unwrap_or(c.config);
+        c = cache_context(o, c.home, config, c.version);
         note("change detected; rebuilding");
         let _ = std::io::stderr().flush();
     }
@@ -979,7 +1023,8 @@ fn watch(o: &Opts, c: &Ctx) -> i32 {
 /// Record file dependencies and virtual-path exclusions, omitting bundled libraries.
 pub fn write_depfile(names: impl Iterator<Item = String>) {
     let Ok(path) = std::env::var("TSN_DEPFILE") else { return };
-    let mut v: Vec<String> = names.filter(|n| n.starts_with("!absent:") || Path::new(n).is_file()).collect();
+    let mut v: Vec<String> = names.chain(crate::wasm::external_modules())
+        .filter(|n| n.starts_with("!absent:") || n.starts_with("!dir:") || Path::new(n).is_file()).collect();
     v.sort();
     v.dedup();
     let text: String = v.iter().map(|n| format!("{n}\n")).collect();

@@ -156,13 +156,27 @@ pub(crate) fn attributes(decl: P<Node>) -> u32 {
     flags
 }
 
+pub(crate) fn site_flags(spec: P<Node>, kind: u32, probe: bool) -> u32 {
+    let attrs = spec.parent().map_or(0, attributes);
+    if probe && kind < 2 && resolve::is_package_subpath(spec.text()) { attrs | 4 } else { attrs }
+}
+
 pub fn checker_source(checker: &mut Checker, spec: P<Node>) -> Option<Option<P<SourceFile>>> {
     let symbol = checker.resolve_external_module_name_exported(spec, None)?;
     Some(symbol.declarations().iter().copied().find(|d| d.kind() == Kind::SourceFile).map(|d| d.as_source_file_p()))
 }
 
-pub fn literal_sites(f: P<SourceFile>) -> impl Iterator<Item = (P<Node>, resolve::Kind, u32)> {
-    npm::specifiers(f).into_iter().filter_map(|(spec, loader)| {
+pub fn literal_sites(checker: &mut Checker, f: P<SourceFile>) -> impl Iterator<Item = (P<Node>, resolve::Kind, u32)> + use<> {
+    let mut sites = npm::specifiers(f);
+    // .cts keeps TypeScript initialization. Its supported require calls are
+    // collected separately from JS specifiers (see npm and hir_cjs::cjs_call).
+    npm::cts_requires(checker, f, |spec| {
+        let text = spec.text();
+        if crate::nodelib::builtin_name(text).is_some() || (resolve::is_path_spec(text) && text.ends_with(".json")) {
+            sites.push((spec, resolve::Kind::Require));
+        }
+    });
+    sites.into_iter().filter_map(|(spec, loader)| {
         // Parser recovery can yield a missing or non-literal module expression.
         if !matches!(spec.kind(), Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral) {
             return None;
@@ -279,8 +293,9 @@ pub fn collect(program: &'static Program, checker: &mut Checker) -> Result<Snaps
         }
 
         let start = index(out.specs.len())?;
-        for (spec, _, kind) in literal_sites(f) {
-            let attrs = spec.parent().map_or(0, attributes);
+        let probe = npm::ts_subpaths(program, f);
+        for (spec, _, kind) in literal_sites(checker, f) {
+            let attrs = site_flags(spec, kind, probe);
             let target = checker_source(checker, spec)
                 .flatten()
                 .and_then(|source| by_name.get(source.file_name()).copied())

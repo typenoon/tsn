@@ -32,9 +32,16 @@ TSN2_FN TsnV __tsn2_class_callable(TsnV c) { TsnFn2 *f = (TsnFn2 *)tsn2_o(c); f-
 // a class whose [[Call]] runs a function on the caller's `this` (lib/node/events.ts: `EventEmitter.call(this)` in a
 // constructor function that inherits with util.inherits — Node's EventEmitter is a function)
 TSN2_VAR TsnV tsn2_class_calls[8][2]; TSN2_VAR uint32_t tsn2_class_ncalls;
+// Some Node constructors also act as factories on a plain call. Let their
+// library handler choose whether to initialize this or return a new object.
+TSN2_VAR uint8_t tsn2_class_factories;
 TSN2_FN TsnV tsn2_class_call_this(TsnFn2 *self, TsnV this_, int argc, const TsnV *argv) {
   for (uint32_t i = 0; i < tsn2_class_ncalls; i++)
-    if (tsn2_o(tsn2_class_calls[i][0]) == (TsnObj2 *)self && tsn2_isobj(this_)) { tsn2_call(tsn2_class_calls[i][1], this_, argc, argv); return TSN2_UNDEF; }
+    if (tsn2_o(tsn2_class_calls[i][0]) == (TsnObj2 *)self) {
+      if (tsn2_class_factories & (1u << i)) return tsn2_call(tsn2_class_calls[i][1], this_, argc, argv);
+      if (tsn2_isobj(this_)) { tsn2_call(tsn2_class_calls[i][1], this_, argc, argv); return TSN2_UNDEF; }
+      break;
+    }
   tsn2_throw_type_r("Class constructor %s cannot be invoked without 'new'", self->name);
   return TSN2_UNDEF;
 }
@@ -42,6 +49,11 @@ TSN2_FN TsnV __tsn2_class_call(TsnV c, TsnV f) {
   if (tsn2_class_ncalls == 8) tsn2_unsupported("more than 8 callable library classes");
   tsn2_class_calls[tsn2_class_ncalls][0] = c; tsn2_class_calls[tsn2_class_ncalls++][1] = f;
   TsnFn2 *fn = (TsnFn2 *)tsn2_o(c); fn->code = tsn2_class_call_this;
+  return TSN2_UNDEF;
+}
+TSN2_FN TsnV __tsn2_class_call_factory(TsnV c, TsnV f) {
+  __tsn2_class_call(c, f);
+  tsn2_class_factories |= 1u << (tsn2_class_ncalls - 1);
   return TSN2_UNDEF;
 }
 TSN2_FN TsnV tsn2_fnsrc_tostring(TsnV t) {

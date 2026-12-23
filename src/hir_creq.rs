@@ -16,7 +16,7 @@
 //! without an implementation in lib, or a name Node does not know, keeps the run-time path in both forms.
 //!
 //! `__tsn2_builtin_module(id)` (declared only by lib/node/process.ts, for a `process.getBuiltinModule` reached at run
-//! time: `Reflect.apply(desc.value, process, [id])`): `id` compared with every built-in module name (both forms) — the
+//! time: `Reflect.apply(desc.value, process, [id])`): try available exports first, then recognize other built-ins — the
 //! exports object when that module is compiled into the program, `null` for a built-in this program does not contain,
 //! undefined for any other string.
 use super::*;
@@ -100,24 +100,41 @@ impl Lower<'_> {
         let e = |k: EK| HExpr { k, ty: HTy::Other };
         let t = self.tmp(n, "builtin-module:id");
         let arg = self.expr(c.arguments.nodes()[0])?;
-        let mut out = e(EK::Undef);
+        let mut linked = Vec::new();
+        let mut missing = String::new();
+        let mut longest = 0;
         for &b in nodelib::BUILTINS.iter().rev() {
             let spec = format!("node:{b}");
             let file = match self.node.module(&spec) {
                 Some(Ok(file)) if self.module_vars.contains(&cjs::builtin_obj_id(file.file_name())) => Some(file),
                 _ => None,
             };
-            // (a module whose exports object cannot be made here yet: null, refused when asked for at run time)
-            let val = match file.map(|file| self.builtin_exports_of(n, file, &spec)) {
-                Some(Ok(k)) => e(k),
-                _ => e(EK::Null),
+            let bare = nodelib::builtin_name(b).is_some();
+            let Some(Ok(k)) = file.map(|file| self.builtin_exports_of(n, file, &spec)) else {
+                // A flat ASCII string for the names we must recognize but cannot provide. Each record
+                // has its prefix policy and length, followed by the name without "node:".
+                assert!(b.is_ascii() && (1..=94).contains(&b.len()));
+                missing.push(if bare { '+' } else { '!' });
+                missing.push(char::from(32 + b.len() as u8));
+                missing.push_str(b);
+                longest = longest.max(b.len());
+                continue;
             };
             let mut test = e(EK::Bin(BinOp::StrictEq, Box::new(e(EK::Read(t))), Box::new(e(EK::Str(spec.clone())))));
-            if nodelib::builtin_name(b).is_some() {
+            if bare {
                 let bare = e(EK::Bin(BinOp::StrictEq, Box::new(e(EK::Read(t))), Box::new(e(EK::Str(b.to_string())))));
                 test = e(EK::Logical { and: false, a: Box::new(test), b: Box::new(bare) });
             }
-            out = e(EK::Cond(Box::new(test), Box::new(val), Box::new(out)));
+            linked.push((test, e(k)));
+        }
+        let mut out = e(EK::Undef);
+        if !missing.is_empty() {
+            missing.insert(0, char::from(32 + longest as u8));
+            let known = e(EK::Call(Callee::Native("__tsn2_builtin_known".into(), 2), vec![e(EK::Read(t)), e(EK::Str(missing))]));
+            out = e(EK::Cond(Box::new(known), Box::new(e(EK::Null)), Box::new(out)));
+        }
+        for (test, value) in linked {
+            out = e(EK::Cond(Box::new(test), Box::new(value), Box::new(out)));
         }
         Ok(Some(EK::Block(vec![HStmt::Let(t, Some(arg))], Box::new(out))))
     }

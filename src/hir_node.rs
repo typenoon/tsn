@@ -16,10 +16,11 @@ enum NsMember {
 }
 
 /// What an import binding from a built-in module names.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum NodeBinding {
-    /// the declaration of the implementation module's export
-    Decl(P<Node>),
+    /// Storage plus, for synthetic Node modules, the public export symbol.
+    /// Two wrappers can expose the same implementation under distinct bindings.
+    Decl(P<Node>, Option<P<Symbol>>),
     /// the implementation module itself (namespace import; default import without a `default` export)
     Namespace(P<SourceFile>),
     /// a module variable with no declaration of its own (a CommonJS module's export snapshot, hir_cjs.rs)
@@ -48,6 +49,49 @@ pub(super) fn alias_decl(sym: P<Symbol>) -> Option<P<Node>> {
         .or_else(|| decls.first().copied())
 }
 
+pub(super) fn alias_without_value(sym: P<Symbol>) -> bool {
+    sym.flags().intersects(tsrs_ast::SymbolFlags::Alias) && !sym.flags().intersects(tsrs_ast::SymbolFlags::Value)
+}
+
+/// A class can have a runtime value even though an import or export
+/// of it is erased. Test the alias itself before inspecting the target.
+pub(super) fn type_only_alias(c: &mut Checker, sym: P<Symbol>) -> bool {
+    alias_without_value(sym)
+        && (c.get_type_only_alias_declaration(sym).is_some()
+            || alias_decl(sym).is_some_and(tsrs_ast::is_type_only_import_or_export_declaration))
+}
+
+/// The checker follows pure aliases but stops when a re-export shares its name
+/// with a type. Snapshot allocation and reads must agree on the value behind it.
+pub(super) fn value_target(c: &mut Checker, mut sym: P<Symbol>) -> P<Symbol> {
+    let mut seen = FxHashSet::default();
+    while alias_without_value(sym) {
+        let next = c.get_aliased_symbol(sym);
+        // Only a further alias needs a cycle check. Ordinary imports allocate nothing here.
+        if next == sym || !alias_without_value(next) || !seen.insert(next) || type_only_alias(c, next) {
+            return next;
+        }
+        sym = next;
+    }
+    sym
+}
+
+/// A declaration may describe an actual JS implementation. Inspect the
+/// import edge, since following the alias can skip a TS barrel's export * and
+/// land directly on a .d.ts with no information about the runtime module.
+pub(super) fn imports_esm(c: &mut Checker, npm: &crate::npm::Modules, sym: P<Symbol>) -> bool {
+    let Some(d) = alias_decl(sym) else { return false };
+    let Some(spec) = nodelib::alias_module_spec(d) else { return false };
+    let Some(file) = tsrs_ast::get_source_file_of_node(d) else { return false };
+    if let Some(target) = npm.module(file.file_name(), spec.text()) {
+        return matches!(target, Ok(crate::npm::Target::Esm(t)) if !t.is_declaration_file());
+    }
+    c.resolve_external_module_name_exported(spec, None).is_some_and(|m| {
+        m.declarations().iter().any(|d| d.kind() == Kind::SourceFile
+            && !d.as_source_file_p().is_declaration_file() && !nodelib::is_lib_file(d.as_source_file_p()))
+    })
+}
+
 /// Whether `sym` is an ambient global alias (e.g. `declare global { export import Bun = BunModule; }` in a `.d.ts`
 /// file) rather than a user import in the current module.
 pub(super) fn is_ambient_global_alias(sym: P<Symbol>) -> bool {
@@ -61,37 +105,42 @@ pub(super) fn is_ambient_global_alias(sym: P<Symbol>) -> bool {
 }
 
 impl Lower<'_> {
-    /// Follow `Alias` chains through merged symbols (such as `export type X = ...; export * as X from "./x.js"`):
-    /// the checker's `get_aliased_symbol` stops at a target that is not a pure alias because it merges with a type or
-    /// interface. For value lowering, keep following `Alias` while the symbol has no value flag of its own.
-    pub(super) fn aliased_symbol(&mut self, mut sym: P<Symbol>) -> P<Symbol> {
-        for _ in 0..64 {
-            if !sym.flags().intersects(tsrs_ast::SymbolFlags::Alias) || sym.flags().intersects(tsrs_ast::SymbolFlags::Value) {
-                break;
-            }
-            let next = self.c.get_aliased_symbol(sym);
-            if next == sym {
-                break;
-            }
-            sym = next;
-        }
-        sym
+    pub(super) fn aliased_symbol(&mut self, sym: P<Symbol>) -> P<Symbol> {
+        value_target(self.c, sym)
     }
 
     /// The export `name` of implementation module `f`: its declaration (through re-exports). None: not exported.
     pub(super) fn node_export(&mut self, f: P<SourceFile>, name: &str) -> Option<P<Node>> {
+        self.node_export_symbol(f, name).map(|(_, d)| d)
+    }
+
+    pub(super) fn node_export_symbol(&mut self, f: P<SourceFile>, name: &str) -> Option<(P<Symbol>, P<Node>)> {
         let m = self.c.get_symbol_of_node_exported(f.as_node())?;
         let s = self.c.try_get_member_in_module_exports(name, m)?;
-        let s = self.aliased_symbol(s);
-        vars::value_decl(s)
+        Some((s, vars::value_decl(self.aliased_symbol(s))?))
     }
 
     /// If alias symbol `sym` (an import binding) is bound, directly or through re-exports, by an import / re-export
     /// of a built-in module: what it names. Err for a built-in module without implementation or a missing export.
     pub(super) fn node_binding(&mut self, n: P<Node>, sym: P<Symbol>) -> Res<Option<NodeBinding>> {
+        // A live re-export can forward to a snapshot at any depth. Only a
+        // repeated symbol proves a cycle. On a depth cutoff the fallback
+        // would resolve through the snapshot to the original live binding.
         let mut sym = sym;
-        for _ in 0..64 {
+        let mut seen = FxHashSet::default();
+        while seen.insert(sym) {
             let Some(d) = alias_decl(sym) else { return Ok(None) };
+            if tsrs_ast::is_type_only_import_or_export_declaration(d) {
+                return Ok(None);
+            }
+            // The checker follows `export default x` through to x. Stop at
+            // the runtime snapshot before following another alias link.
+            if d.kind() == Kind::ExportAssignment && !d.as_export_assignment().is_export_equals()
+                && let Some(file) = tsrs_ast::get_source_file_of_node(d)
+                && self.module_vars.contains(&decl_id(file.file_name(), d))
+            {
+                return Ok(Some(NodeBinding::Decl(d, None)));
+            }
             if let Some(spec) = nodelib::alias_module_spec(d)
                 && let Some(b) = self.json_binding(n, d, spec.text())?
             {
@@ -120,10 +169,11 @@ impl Lower<'_> {
                     None => self.err(n, &format!("module \"{}\" has no export named \"{name}\"; an import of it", spec.text())),
                 };
             }
+            if let Some(b) = self.ts_import_binding(n, d)? {
+                return Ok(Some(b));
+            }
             match self.c.get_immediate_aliased_symbol(sym) {
                 Some(s) if s.flags().intersects(tsrs_ast::SymbolFlags::Alias) => sym = s,
-                // a TypeScript module's `export * from "pkg"` binding (the checker names the package's .d.ts): hir_npm.rs
-                Some(s) => return self.ts_star_binding(n, d, s),
                 _ => return Ok(None),
             }
         }
@@ -156,6 +206,7 @@ impl Lower<'_> {
     fn node_ns_of(&mut self, e: P<Node>) -> Res<Option<P<SourceFile>>> {
         match e.kind() {
             Kind::Identifier => {
+                if self.cts_binding(e).is_some() { return Ok(None); }
                 let Some(sym) = self.c.get_symbol_at_location_exported(e) else { return Ok(None) };
                 if !sym.flags().intersects(tsrs_ast::SymbolFlags::Alias) {
                     return Ok(None);
@@ -173,7 +224,7 @@ impl Lower<'_> {
                 let Some(f) = self.node_ns_of(pa.expression)? else { return Ok(None) };
                 Ok(match self.export_of(e, f, pa.name.text())? {
                     Some(NodeBinding::Namespace(g)) => Some(g),
-                    Some(NodeBinding::Decl(d)) if d.kind() == Kind::SourceFile => Some(d.as_source_file_p()),
+                    Some(NodeBinding::Decl(d, _)) if d.kind() == Kind::SourceFile => Some(d.as_source_file_p()),
                     _ => None,
                 })
             }
@@ -192,10 +243,15 @@ impl Lower<'_> {
             return Ok(None);
         }
         let Some(f) = self.node_ns_of(pa.expression)? else { return Ok(None) };
+        // Ordinary property access preserves the receiver on ns.default()
+        // and returns undefined for properties of the underlying value.
+        if cts_assignment(f).is_some() { return Ok(None); }
         let name = pa.name.text().to_string();
+        // Fall back to the actual namespace object for a hidden property.
+        if self.node.private_exports(f).contains(&name.as_str()) { return Ok(None); }
         match self.export_of(n, f, &name)? {
-            Some(NodeBinding::Decl(d)) if d.kind() == Kind::SourceFile => Ok(Some(NsMember::Ns(d.as_source_file_p()))),
-            Some(NodeBinding::Decl(d)) => self.node_decl_id(n, d).map(|x| Some(NsMember::Id(x))),
+            Some(NodeBinding::Decl(d, _)) if d.kind() == Kind::SourceFile => Ok(Some(NsMember::Ns(d.as_source_file_p()))),
+            Some(NodeBinding::Decl(d, _)) => self.node_decl_id(n, d).map(|x| Some(NsMember::Id(x))),
             Some(NodeBinding::Var(id)) => Ok(Some(NsMember::Id(id))),
             Some(NodeBinding::Namespace(g)) => Ok(Some(NsMember::Ns(g))),
             None if nodelib::is_lib_file(f) => self.err(n, &format!("export \"{name}\" of built-in module {}", f.file_name().rsplit("/node/").next().unwrap_or(""))),
@@ -217,7 +273,7 @@ impl Lower<'_> {
     pub(super) fn node_resolve(&mut self, n: P<Node>, sym: P<Symbol>) -> Res<Option<DeclId>> {
         if sym.flags().intersects(tsrs_ast::SymbolFlags::Alias) {
             return match self.node_binding(n, sym)? {
-                Some(NodeBinding::Decl(d)) => self.node_decl_id(n, d).map(Some),
+                Some(NodeBinding::Decl(d, _)) => self.node_decl_id(n, d).map(Some),
                 Some(NodeBinding::Var(id)) => Ok(Some(id)),
                 Some(NodeBinding::Namespace(_)) => self.err(n, "a built-in module's namespace object used as a value"),
                 None => Ok(None),

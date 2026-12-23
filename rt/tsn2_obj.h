@@ -363,6 +363,10 @@ TSN2_FN void tsn2_throw_type(const char *fmt, const char *a) {
   exit(1);
 }
 // a TypeError thrown through the pending-exception flag (tsn2_exc.h): the caller returns at once
+#ifndef TSN2_MULTI
+// Keep the 512-byte buffer off the normal path. Multi-unit builds use C99 inline linkage.
+__attribute__((noinline))
+#endif
 TSN2_FN void tsn2_throw_type_r(const char *fmt, const char *a) {
   char m[512]; snprintf(m, sizeof m, fmt, a);
   tsn2_raise(1, m);

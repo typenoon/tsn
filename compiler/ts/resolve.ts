@@ -125,7 +125,7 @@ function directoryImport(path: string, dir: string): Resolution {
 }
 
 /** Built-in modules are handled by the caller. */
-export function resolve(fs: Fs, dir: string, spec: string, kind: Kind): Resolution {
+export function resolve(fs: Fs, dir: string, spec: string, kind: Kind, probeSubpath = false): Resolution {
   let found: Resolution | undefined;
   if (isPathSpec(spec)) {
     const path = normalize(joinPath(dir, spec));
@@ -140,7 +140,7 @@ export function resolve(fs: Fs, dir: string, spec: string, kind: Kind): Resoluti
     const pathFound = cjsDotFile(fs, dir, spec);
     if (pathFound !== undefined) found = success(pathFound);
   } else {
-    found = spec.startsWith("#") ? packageImports(fs, dir, spec, kind) : packageResolve(fs, dir, spec, kind);
+    found = spec.startsWith("#") ? packageImports(fs, dir, spec, kind) : packageResolve(fs, dir, spec, kind, probeSubpath);
   }
   if (found === undefined) return failure(`Cannot find module '${spec}' imported from ${dir}`);
   return found.ok ? success(fs.real(found.path)) : found;
@@ -276,7 +276,7 @@ export function format(fs: Fs, path: string, hasEsmSyntax: () => boolean): Forma
   }
 }
 
-function packageResolve(fs: Fs, dir: string, spec: string, kind: Kind): Resolution | undefined {
+function packageResolve(fs: Fs, dir: string, spec: string, kind: Kind, probeSubpath = false): Resolution | undefined {
   const pkg = splitPackage(spec);
   if (pkg === undefined) return failure(`Invalid module specifier '${spec}' imported from ${dir}`);
   const scope = nearestPackage(fs, dir);
@@ -302,8 +302,13 @@ function packageResolve(fs: Fs, dir: string, spec: string, kind: Kind): Resoluti
   } else {
     const path = normalize(joinPath(root, pkg.subpath));
     if (kind === "import") {
-      if (fs.isDir(path)) return directoryImport(path, dir);
-      if (fs.isFile(path)) found = path;
+      // Only a static TypeScript site can opt in, after exports and the
+      // package root have both been handled with normal import conditions.
+      if (probeSubpath) {
+        found = pkg.subpath.endsWith("/") ? cjsDir(fs, path) : cjsFileOrDir(fs, path);
+      }
+      if (found === undefined && fs.isDir(path)) return directoryImport(path, dir);
+      if (!probeSubpath && fs.isFile(path)) found = path;
     } else {
       found = cjsFileOrDir(fs, path);
     }
@@ -334,8 +339,11 @@ function cjsFile(fs: Fs, path: string): string | undefined {
 }
 
 function cjsFileOrDir(fs: Fs, path: string): string | undefined {
-  const file = cjsFile(fs, path);
-  if (file !== undefined || !fs.isDir(path)) return file;
+  return cjsFile(fs, path) ?? cjsDir(fs, path);
+}
+
+function cjsDir(fs: Fs, path: string): string | undefined {
+  if (!fs.isDir(path)) return undefined;
   const main = property(metadata(fs, path), "main");
   if (typeof main === "string") {
     const candidate = normalize(joinPath(path, main));
@@ -471,11 +479,11 @@ export class Cached {
     this.fs = fs;
   }
 
-  resolve(dir: string, spec: string, kind: Kind): Resolution {
-    const key = JSON.stringify([dir, spec, kind]);
+  resolve(dir: string, spec: string, kind: Kind, probeSubpath = false): Resolution {
+    const key = JSON.stringify([dir, spec, kind, probeSubpath]);
     const previous = this.memo.get(key);
     if (previous !== undefined) return previous;
-    const result = resolve(this.fs, dir, spec, kind);
+    const result = resolve(this.fs, dir, spec, kind, probeSubpath);
     this.memo.set(key, result);
     return result;
   }

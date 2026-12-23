@@ -33,6 +33,7 @@ mod inc;
 pub use inc::{Frozen, finish_keep, predict_again, solve_only, update_specialized};
 #[path = "predict_modvar.rs"]
 mod modvar;
+pub(crate) use modvar::first_named;
 #[path = "predict_class.rs"]
 mod class;
 #[path = "predict_census.rs"]
@@ -2714,6 +2715,30 @@ impl<'a> G<'a> {
     fn transfer(&mut self, fi: u32, i: &mir::Inst) -> AV {
         let v = |g: &G, x: ValId| g.refined(fi, x);
         self.cur_dst = i.dst;
+        // Legacy method decorators are applied by a helper with ([decorators], target, key, null).
+        // The helper may be imported or aliased, and its defineProperty may see only an unknown
+        // target and a computed key. Record the possible write before losing the literal key at
+        // the call boundary. As in set(), this invalidates both cstatic reads and the pin itself.
+        if self.opts.cstatic
+            && let Op::CallDirect(_, xs) | Op::Call(_, _, xs) | Op::CallMethod(_, _, xs, _) | Op::CallMethodElem(_, _, xs, _) = &i.op
+            && let [ds, target, key, desc] = xs.as_slice()
+            && matches!(self.def_inst(fi, *desc).map(|d| &d.op), Some(Op::Const(Const::Null)))
+            && matches!(self.def_inst(fi, *ds).map(|d| &d.op), Some(Op::NewArr(_)))
+        {
+            let a = v(self, *target);
+            if let Some(k) = self.const_str(fi, *key) {
+                if a.top || a.objs.iter().any(|s| self.cls.class.contains_key(s)) {
+                    let ki = self.key(&k);
+                    self.flow(NK::Inh(ki | INH_TW_BIT), &AV::top());
+                }
+            } else {
+                for s in a.objs {
+                    if self.cls.class.contains_key(&s) {
+                        self.flow(NK::Dyn(s), &AV::top());
+                    }
+                }
+            }
+        }
         match &i.op {
             Op::Class(..) | Op::Construct(..) if class::handles(i) => class::transfer(self, fi, i),
             Op::Native(n, xs) if n.starts_with("__tsn2_js_") && n != "__tsn2_js_install_array" => {

@@ -33,7 +33,9 @@ interface Options {
 
 function parse(args: string[], run: boolean): Options {
   const opts: Options = {
-    cache: true, verbose: false, watch: false, strip: false, forge: false, explicitBackend: false,
+    // A cached executable would skip the requested frontend check (src/driver.rs).
+    cache: process.env.TSN_MODULE_GRAPH_CHECK === undefined,
+    verbose: false, watch: false, strip: false, forge: false, explicitBackend: false,
     project: "", output: "", ccFlags: [], diagnostics: [], programArgs: [],
   };
   let release = false;

@@ -16,7 +16,7 @@
 //!   (npm::cjs_export_names) = `module.exports[name]`. Import bindings read those snapshot variables.
 use super::node::NodeBinding;
 use super::*;
-use crate::npm;
+use crate::npm::{self, declared_here};
 
 pub(super) fn cjs_id(file: &str, what: &str) -> DeclId {
     let mut h = crate::driver::Fnv::new();
@@ -71,6 +71,12 @@ pub fn cjs_vars(f: P<SourceFile>, m: &npm::Modules) -> Vec<DeclId> {
     // and its "evaluated" flag for dynamic import() (hir_meta.rs)
     // (and the object require() of an ES module returns, hir_meta.rs require_esm)
     let mut v: Vec<DeclId> = vec![super::modns::modns_id(file), super::meta::dyn_flag_id(file), super::modns::require_ns_id(file)];
+    if m.require_deps.contains_key(&f) {
+        v.push(super::meta::active_id(file));
+        if super::meta::has_links(m, f) {
+            v.push(super::meta::visit_id(file));
+        }
+    }
     v.extend(m.json_owned(f).iter().map(|j| json_id(j)));
     v.extend(m.text_owned(f).iter().map(|t| text_id(t)));
     if m.meta_object.contains(file) {
@@ -84,9 +90,9 @@ pub fn cjs_vars(f: P<SourceFile>, m: &npm::Modules) -> Vec<DeclId> {
     }
     if m.require_cache {
         v.push(cjs_id(file, "load:failed"));
-        if m.module_rebound.contains(file) {
-            v.push(cjs_id(file, "record"));
-        }
+    }
+    if m.module_rebound.contains(file) {
+        v.push(cjs_id(file, "record"));
     }
     v.extend(WRAPPER.iter().map(|w| cjs_id(file, w)));
     v.push(cjs_id(file, "this"));
@@ -107,15 +113,6 @@ fn get(o: HExpr, k: &str) -> HExpr {
 
 fn set(v: DeclId, x: HExpr) -> HStmt {
     HStmt::Expr(e(EK::Assign(Place::Var(Var::Module(v)), None, Box::new(x))))
-}
-
-/// `name` at `n` is bound by a declaration of this file (shadowing the CommonJS wrapper's binding)?
-fn declared_here(c: &mut Checker, file: P<SourceFile>, n: P<Node>) -> bool {
-    let Some(sym) = c.get_symbol_at_location_exported(n) else { return false };
-    sym.declarations().iter().any(|&d| {
-        tsrs_ast::get_source_file_of_node(d).is_some_and(|f| f.file_name() == file.file_name())
-            && matches!(d.kind(), Kind::VariableDeclaration | Kind::Parameter | Kind::BindingElement | Kind::FunctionDeclaration | Kind::ClassDeclaration | Kind::ImportSpecifier | Kind::ImportClause | Kind::NamespaceImport | Kind::FunctionExpression | Kind::ClassExpression)
-    })
 }
 
 /// The property itself never escapes. Only lower an actual element read, never the
@@ -158,8 +155,16 @@ pub fn rebound(f: P<SourceFile>) -> bool {
     any_node(f.as_node(), &mut |n| n.kind() == Kind::Identifier && n.text() == "module" && args::is_write_delete_or_callee(n))
 }
 
-pub(super) fn record_id(f: P<SourceFile>, m: &npm::Modules) -> DeclId {
-    cjs_id(f.file_name(), if m.module_rebound.contains(f.file_name()) { "record" } else { "module" })
+fn record_id(f: P<SourceFile>, m: &npm::Modules) -> DeclId {
+    loader_record(f.file_name(), m)
+}
+
+fn loader_record(file: &str, m: &npm::Modules) -> DeclId {
+    cjs_id(file, if m.module_rebound.contains(file) { "record" } else { "module" })
+}
+
+pub(super) fn require_main(m: &npm::Modules) -> EK {
+    if m.has_cjs_entry() { EK::Read(Var::Module(loader_record(&m.entry, m))) } else { EK::Undef }
 }
 
 fn cache_id(m: &npm::Modules) -> DeclId {
@@ -256,10 +261,15 @@ impl Lower<'_> {
         self.is_cjs().then(|| EK::Read(Var::Module(cjs_id(self.file.file_name(), "this"))))
     }
 
-    /// Call hook: `require("lit")` in a CommonJS file.
+    /// CommonJS literal requires, including builtins and local JSON in TypeScript .cts files.
     pub(super) fn cjs_call(&mut self, n: P<Node>) -> Res<Option<EK>> {
         let Some(a) = npm::require_spec(n) else { return Ok(None) };
-        if !self.is_cjs() || declared_here(self.c, self.file, n.as_call_expression().expression) {
+        let file = self.file.file_name();
+        let cts = file.ends_with(".cts") && (crate::nodelib::builtin_name(a.text()).is_some() || self.npm.required(file, a.text()).is_some());
+        if !self.is_cjs() && !cts {
+            return Ok(None);
+        }
+        if declared_here(self.c, self.file, n.as_call_expression().expression) {
             return Ok(None);
         }
         let spec = a.text().to_string();
@@ -326,7 +336,11 @@ impl Lower<'_> {
     }
 
     fn cjs_throw(&mut self, n: P<Node>, msg: String, props: Vec<(Key, HExpr)>) -> EK {
-        let err = e(EK::New(Box::new(e(EK::Global("Error".into()))), vec![e(EK::Str(msg))], "Error".into()));
+        self.cjs_throw_message(n, e(EK::Str(msg)), props)
+    }
+
+    pub(super) fn cjs_throw_message(&mut self, n: P<Node>, msg: HExpr, props: Vec<(Key, HExpr)>) -> EK {
+        let err = e(EK::New(Box::new(e(EK::Global("Error".into()))), vec![msg], "Error".into()));
         let err = e(EK::Call(Callee::Method(Box::new(e(EK::Global("Object".into()))), Key::Name("assign".into())), vec![err, e(EK::Object(props))]));
         let off = self.loc(n);
         EK::Block(vec![HStmt::Throw(err, off)], Box::new(e(EK::Undef)))
@@ -421,7 +435,7 @@ impl Lower<'_> {
     fn builtin_exports_make(&mut self, n: P<Node>, f: P<SourceFile>, spec: &str) -> Res<HExpr> {
         let value = |l: &mut Self, id: DeclId| e(if l.module_funcs.contains(&id) { EK::FuncRef(id) } else { EK::Read(l.var_of(id)) });
         Ok(match self.export_of(n, f, "default")? {
-            Some(NodeBinding::Decl(d)) => {
+            Some(NodeBinding::Decl(d, _)) => {
                 let id = self.node_decl_id(n, d)?;
                 value(self, id)
             }
@@ -432,20 +446,13 @@ impl Lower<'_> {
                 let names: Vec<String> = self.c.get_exports_of_module_exported(m).iter().filter(|s| s.flags().intersects(tsrs_ast::SymbolFlags::Value | tsrs_ast::SymbolFlags::Alias)).map(|s| s.name().to_string()).collect();
                 let mut props = Vec::new();
                 for name in names {
-                    match self.export_of(n, f, &name)? {
-                        Some(NodeBinding::Decl(d)) => {
-                            // (an exported type alias / interface that shares no value: skipped by the Value filter;
-                            // an alias that is only a type resolves to no module storage)
-                            let Ok(id) = self.node_decl_id(n, d) else { continue };
-                            let v = value(self, id);
-                            props.push((Key::Name(name), v));
-                        }
-                        Some(NodeBinding::Var(id)) => {
-                            let v = value(self, id);
-                            props.push((Key::Name(name), v));
-                        }
-                        _ => return self.err(n, &format!("require() of the built-in module \"{spec}\" (export {name})")),
-                    }
+                    // require() uses the implementation object, independently of ESM named exports.
+                    let Some(d) = self.node_export(f, &name) else {
+                        return self.err(n, &format!("require() of the built-in module \"{spec}\" (export {name})"));
+                    };
+                    // A type alias can have an export symbol but no storage.
+                    let Ok(id) = self.node_decl_id(n, d) else { continue };
+                    props.push((Key::Name(name), value(self, id)));
                 }
                 e(EK::Object(props))
             }
@@ -490,7 +497,7 @@ impl Lower<'_> {
         again.push(HStmt::Return(Some(get(module(), "exports"))));
         let mut load = vec![HStmt::If(e(EK::Bin(BinOp::StrictNe, Box::new(module()), Box::new(e(EK::Undef)))), again, vec![])];
         let obj = EK::Object(vec![
-            (Key::Name("id".into()), e(EK::Str(if cached && file == self.npm.entry { ".".into() } else { file.clone() }))),
+            (Key::Name("id".into()), e(EK::Str(if file == self.npm.entry { ".".into() } else { file.clone() }))),
             (Key::Name("path".into()), e(EK::Str(dir.clone()))),
             (Key::Name("exports".into()), e(EK::Object(vec![]))),
             (Key::Name("filename".into()), e(EK::Str(file.clone()))),
@@ -518,7 +525,16 @@ impl Lower<'_> {
             None
         };
         load.extend(self.require_fn(resolver));
-        load.push(HStmt::Expr(e(EK::Call(Callee::Func(init_id(&file)), vec![]))));
+        let init = HStmt::Expr(e(EK::Call(Callee::Func(init_id(&file)), vec![])));
+        if self.npm.require_deps.contains_key(&self.file) {
+            // Pure CJS cycles still see partial exports. Only an ES graph
+            // linked from require() checks this private wrapper state.
+            let active = super::meta::active_id(&file);
+            load.push(set(active, e(EK::Bool(true))));
+            load.push(HStmt::Try { body: vec![init], catch: None, finally: Some(vec![set(active, e(EK::Bool(false)))]) });
+        } else {
+            load.push(init);
+        }
         load.push(HStmt::Expr(e(EK::Assign(Place::Prop(Box::new(module()), Key::Name("loaded".into())), None, Box::new(e(EK::Bool(true)))))));
         if cached {
             // A second execution would reuse the first wrapper's module variables.

@@ -189,6 +189,7 @@ impl Lower<'_> {
                 let id = self.binding_id(decl);
                 let v = self.typed_binding(decl, name, v);
                 out.push(HStmt::Let(self.var_of(id), Some(v)));
+                self.tdz_mark(id, out);
                 Ok(())
             }
             Kind::ObjectBindingPattern => {

@@ -104,11 +104,21 @@ TSN2_FN TsnStr2 *tsn2_str16(const uint16_t *u, size_t n) {
   if (i == n) { TsnStr2 *s = tsn2_salloc1(n); for (size_t j = 0; j < n; j++) s->b[j] = (char)u[j]; return s; }
   TsnStr2 *s = tsn2_salloc2(n); memcpy(tsn2_s2p(s), u, 2 * n); return s;
 }
+static inline size_t tsn2_ascii_run(const uint8_t *p, size_t i, size_t n) {
+  for (uint64_t w; i + 8 <= n; i += 8) { memcpy(&w, p + i, 8); if (w & 0x8080808080808080ull) break; }
+  while (i < n && p[i] < 0x80) i++;
+  return i;
+}
 // From UTF-8 (WTF-8: surrogates encoded on their own as 3 bytes are kept as single units). Invalid bytes become U+FFFD.
 TSN2_FN TsnStr2 *tsn2_str_utf8(const char *p, size_t n) {
-  uint16_t sb[256]; uint16_t *u = n <= 256 ? sb : (uint16_t *)malloc(2 * n + 2); size_t k = 0;
+  uint16_t sb[256];
   const uint8_t *q = (const uint8_t *)p;
-  for (size_t i = 0; i < n;) {
+  // Large ASCII inputs can go straight to a one-byte string, without a temporary UTF-16 buffer.
+  size_t k = n > 256 ? tsn2_ascii_run(q, 0, n) : 0;
+  if (k && k == n) return tsn2_str1(p, n);
+  uint16_t *u = n <= 256 ? sb : (uint16_t *)malloc(2 * n + 2);
+  for (size_t j = 0; j < k; j++) u[j] = q[j];
+  for (size_t i = k; i < n;) {
     uint32_t c = q[i], cp; int len;
     if (c < 0x80) { cp = c; len = 1; }
     else if ((c & 0xE0) == 0xC0 && i + 1 < n) { cp = ((c & 0x1F) << 6) | (q[i + 1] & 0x3F); len = 2; }

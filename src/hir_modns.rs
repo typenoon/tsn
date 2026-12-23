@@ -5,7 +5,7 @@
 //! current value — bindings stay live. Static `ns.x` is unchanged (no object; hir_node.rs / hir.rs ns_member).
 //! Export names: JavaScript ES modules from their syntax (`export *` adds the other modules' names except `default`
 //! and names two star exports provide differently), CommonJS modules `default` + the lexer's names, TypeScript modules
-//! the checker's value exports; a built-in module's namespace also has `default` = its exports object when the
+//! the checker's candidates plus builtin names on runtime stars. A builtin also has `default` = its exports object when the
 //! implementation has no default export (Node's built-in ESM wrappers).
 use super::node::NodeBinding;
 use super::*;
@@ -126,11 +126,11 @@ impl Lower<'_> {
             })
         };
         match self.export_of(n, f, name)? {
-            Some(NodeBinding::Decl(d)) if d.kind() == Kind::SourceFile => {
+            Some(NodeBinding::Decl(d, _)) if d.kind() == Kind::SourceFile => {
                 let k = self.module_ns_value(n, d.as_source_file_p())?;
                 Ok(e(k))
             }
-            Some(NodeBinding::Decl(d)) => {
+            Some(NodeBinding::Decl(d, _)) => {
                 let id = self.node_decl_id(n, d)?;
                 Ok(value(self, id))
             }
@@ -149,6 +149,9 @@ impl Lower<'_> {
 
     /// The export names of module `f` (unsorted).
     fn ns_names(&mut self, n: P<Node>, f: P<SourceFile>) -> Res<Vec<String>> {
+        if cts_assignment(f).is_some() {
+            return Ok(vec!["default".into(), "module.exports".into()]);
+        }
         if self.npm.is_cjs(f) {
             let mut v = vec!["default".to_string(), "module.exports".to_string()];
             v.extend(npm::cjs_export_names(f, &self.npm));
@@ -160,18 +163,64 @@ impl Lower<'_> {
         }
         let Some(m) = self.c.get_symbol_of_node_exported(f.as_node()) else { return self.err(n, &format!("the namespace object of {}", f.file_name())) };
         let mut v = Vec::new();
+        let lib = nodelib::is_lib_file(f);
+        let hidden = self.node.private_exports(f);
         for s in self.c.get_exports_of_module_exported(m) {
             let name = s.name().to_string();
-            if name == "export=" {
+            if hidden.contains(&name.as_str()) { continue; }
+            // A JS star can carry @types/node's synthetic export= through
+            // to a TS wrapper. Only an assignment here makes this module
+            // an export= module. Resolve inherited names against the code.
+            if name == "export=" && m.exports().is_some_and(|table| table.lookup(&name).is_some()) {
                 return self.err(n, &format!("the namespace object of a module with `export =` ({})", f.file_name()));
             }
-            let value = self.aliased_symbol(s).flags().intersects(tsrs_ast::SymbolFlags::Value);
-            if value {
-                v.push(name);
+            // The checker may have kept a type-only path when two stars
+            // meet. Resolve inherited names by the same rule as reads.
+            if !lib && (!m.exports().is_some_and(|table| table.lookup(&name).is_some())
+                || node::type_only_alias(self.c, s))
+            {
+                if self.namespace_has(n, f, &name)? {
+                    v.push(name);
+                }
+                continue;
             }
+            if node::type_only_alias(self.c, s) {
+                continue;
+            }
+            let target = self.aliased_symbol(s);
+            if !target.flags().intersects(tsrs_ast::SymbolFlags::Value) {
+                continue;
+            }
+            // An ambient declaration in source contributes no namespace
+            // property. A .d.ts or built-in stub can have a separate implementation.
+            if let Some(d) = vars::value_decl(target)
+                && tsrs_ast::get_source_file_of_node(d).is_some_and(|file| !file.is_declaration_file() && !nodelib::is_lib_file(file))
+                && !vars::has_storage(d)
+            {
+                continue;
+            }
+            v.push(name);
         }
-        if nodelib::is_lib_file(f) && !v.iter().any(|x| x == "default") {
-            v.push("default".into());
+        if lib {
+            if !v.iter().any(|x| x == "default") { v.push("default".into()); }
+        } else {
+            // Supplement the checker's candidates from actual builtin
+            // namespaces. Walk each ordinary star edge once, even across a
+            // JS/TS cycle. Resolve from the root to respect local shadows.
+            let mut seen = FxHashSet::default();
+            let mut pending = vec![f];
+            while let Some(t) = pending.pop() {
+                if !seen.insert(t) || self.npm.is_cjs(t) { continue; }
+                if nodelib::is_lib_file(t) || cts_assignment(t).is_some() {
+                    for name in self.ns_names(n, t)? {
+                        if name != "default" && !v.contains(&name) && self.namespace_has(n, f, &name)? {
+                            v.push(name);
+                        }
+                    }
+                } else {
+                    pending.extend(self.value_star_targets(t));
+                }
+            }
         }
         Ok(v)
     }
@@ -230,8 +279,6 @@ impl Lower<'_> {
             }
         }
         // star exports: names not exported here, except `default`; a name two stars bind differently is left out
-        let mut from_stars: Vec<(String, Option<P<Node>>)> = Vec::new();
-        let mut ambiguous: Vec<String> = Vec::new();
         for m in stars {
             let t = match self.link_module(m, m.text()) {
                 Some(Ok(t)) => t,
@@ -239,21 +286,11 @@ impl Lower<'_> {
             };
             let names = if self.npm.is_cjs(t) || !npm::is_js(t) { self.ns_names(n, t)? } else { self.js_names(n, t, seen)? };
             for name in names {
-                if name == "default" || own.contains(&name) {
-                    continue;
-                }
-                let b = match self.export_of(n, t, &name)? {
-                    Some(NodeBinding::Decl(d)) => Some(d),
-                    _ => None,
-                };
-                match from_stars.iter().find(|x| x.0 == name) {
-                    Some(x) if x.1.is_none() || x.1 != b => ambiguous.push(name),
-                    Some(_) => {}
-                    None => from_stars.push((name, b)),
+                if name != "default" && !own.contains(&name) && self.namespace_has(n, f, &name)? {
+                    own.push(name);
                 }
             }
         }
-        own.extend(from_stars.into_iter().map(|x| x.0).filter(|x| !ambiguous.contains(x)));
         Ok(own)
     }
 }

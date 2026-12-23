@@ -289,6 +289,16 @@ export class EventTarget {
   }
 }
 
+// events.listenerCount uses the size of the listener list in Node. Here the head is a sentinel,
+// and removed entries are unlinked, so only count its successors. Look up the key without coercion.
+export function countEventTargetListeners(target: EventTarget, type: string | symbol): number {
+  const list = listenersOf(target).get(type as string);
+  if (list === undefined) return 0;
+  let count = 0;
+  for (let l = list.next; l !== undefined; l = l.next) count++;
+  return count;
+}
+
 // ---- AbortSignal / AbortController ----
 
 interface SigState {

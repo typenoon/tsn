@@ -12,6 +12,35 @@ import { validateFunction, validateBoolean, validateObject, validateString } fro
 import { MIMEType, MIMEParams } from "./internal/mime.ts";
 import { AbortSignal } from "./internal/event_target.ts";
 import { parseEnv } from "./internal/dotenv.ts";
+import { debounce, throttle } from "./internal/util_timing.ts";
+
+// The bundled @types/node predates these exports. Preserve the
+// callback's parameters and the value produced after promise assimilation.
+interface TimedCall<Args extends unknown[], Result> {
+  (...args: Args): Promise<Awaited<Result>>;
+  readonly pending: Promise<Awaited<Result>> | null;
+  readonly pendingCount: number;
+  cancel(reason?: unknown): void;
+  ref(): this;
+  unref(): this;
+}
+interface DebouncedCall<Args extends unknown[], Result> extends TimedCall<Args, Result> {
+  flush(): void;
+}
+interface ThrottledCall<Args extends unknown[], Result> extends TimedCall<Args, Result> {
+  readonly activeCount: number;
+  hasImmediateCapacity(): boolean;
+}
+declare module "util" {
+  export function debounce<Args extends unknown[], Result>(
+    fn: (...args: Args) => Result, wait: number,
+    options?: { leading?: boolean; rejectOnCancel?: boolean; signal?: globalThis.AbortSignal },
+  ): DebouncedCall<Args, Result>;
+  export function throttle<Args extends unknown[], Result>(
+    fn: (...args: Args) => Result, limit: number, interval: number,
+    options?: { concurrency?: number; maxPending?: number; overflow?: "queue" | "drop"; strict?: boolean; signal?: globalThis.AbortSignal },
+  ): ThrottledCall<Args, Result>;
+}
 
 declare function __tsn2_unsupported(what: string): never;
 declare function __tsn2_fn_rename(f: unknown, name: string): void;
@@ -813,12 +842,13 @@ export function parseArgs(config?: ParseArgsConfig): ParseArgsResult {
   return out;
 }
 
-export { TextEncoder, TextDecoder, MIMEType, MIMEParams, parseEnv };
+export { TextEncoder, TextDecoder, MIMEType, MIMEParams, parseEnv, debounce, throttle };
 export const types = typesNs;
 export const isArray = deprecate((value: unknown) => Array.isArray(value),
   "The `util.isArray` API is deprecated. Please use `Array.isArray()` instead.", "DEP0044");
 
 export default {
+  get debounce() { return debounce; }, get throttle() { return throttle; },
   format: format, formatWithOptions: formatWithOptions, inspect: inspect, stripVTControlCharacters: stripVTControlCharacters,
   styleText: styleText, getSystemErrorName: getSystemErrorName, getSystemErrorMessage: getSystemErrorMessage, getSystemErrorMap: getSystemErrorMap,
   toUSVString: toUSVString, inherits: inherits, deprecate: deprecate, debuglog: debuglog, debug: debuglog, promisify: promisify, callbackify: callbackify,

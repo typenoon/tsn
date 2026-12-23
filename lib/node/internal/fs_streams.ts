@@ -2,12 +2,12 @@
 // Loaded on demand (src/nodelib.rs ON_DEMAND: a source file mentions createReadStream / createWriteStream / stdin) and
 // registered into fs.ts / process.ts, so programs without them do not compile node:stream.
 // As Node 24's lib/internal/fs/streams.js: the file is opened in _construct (then "open" (fd) and "ready"); an open failure
-// destroys the stream with the error ("error", then "close"). Reads of a regular file run from immediates (epoll does not
-// take regular files); writes are synchronous. A read range (start / end) reads at positions, like Node's ReadStream.
+// destroys the stream with the error ("error", then "close"). Regular files are read from immediates. Writes are
+// synchronous. A read range (start / end) reads at positions, like Node's ReadStream.
 // Not supported yet: WriteStream's start, the fs option, signal, flush.
 import { FdReadable, FdWritable } from "./fdstream.ts";
 import type { StreamCallback } from "./streams.ts";
-import { openSync, readSync, __setFsStreams } from "../fs.ts";
+import { fstatSync, openSync, readSync, __setFsStreams } from "../fs.ts";
 import { Buffer } from "../buffer.ts";
 import { invalidArgType, outOfRange } from "./errors.ts";
 import { pathFromFileURL } from "./file_url.ts";
@@ -116,19 +116,29 @@ export class ReadStream extends FdReadable {
     this.push(got === want ? buf : buf.subarray(0, got));
   }
   _construct(cb: StreamCallback): void {
-    if (this.__fd >= 0) {
-      cb();
-      return;
+    const opening = this.__fd < 0;
+    if (opening) {
+      try {
+        this.__fd = openSync(this.path as string, this.flags, this.mode);
+      } catch (e) {
+        cb(e as Error);
+        return;
+      }
+      this.pending = false;
     }
-    try {
-      this.__fd = openSync(this.path as string, this.flags, this.mode);
-    } catch (e) {
-      cb(e as Error);
-      return;
+    // kqueue accepts regular files but need not signal again after the last byte.
+    // Schedule reads until read returns zero, including for a caller-supplied fd.
+    if (this.start === undefined && this.end === Infinity) {
+      try {
+        this.__sync = fstatSync(this.__fd).isFile();
+      } catch {
+        // Let the usual watch/read path report descriptor errors.
+      }
     }
-    this.pending = false;
-    this.emit("open", this.__fd);
-    this.emit("ready");
+    if (opening) {
+      this.emit("open", this.__fd);
+      this.emit("ready");
+    }
     cb();
   }
   get fd(): number | null {

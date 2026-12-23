@@ -74,12 +74,10 @@ After:  `import * as a from "./plugins/a.js"; import * as b from "./plugins/b.js
 Before: `(fs as any).readFileSync = fake;`
 After:  `function load(read: (p: string) => string = (p) => fs.readFileSync(p, "utf8")) { … }`
 
-## TSN1008 — WebAssembly
-**What:** `WebAssembly.*` and packages built on a `.wasm` module.
-**Why:** no WebAssembly engine is embedded. These compile to throw `TsnUnsupportedError` where they run, so a program's own fallback works.
-**Rewrite:** use a native TypeScript implementation, or keep the `try`/`catch` fallback the program already has.
-Before: `const { instance } = await WebAssembly.instantiate(bytes);`
-After:  `try { … } catch { /* pure TypeScript path */ }`
+## TSN1008 — WebAssembly modules unknown at build time
+**What:** the application loads WebAssembly bytes that were unavailable to the compiler.
+**Why:** tsn compiles known modules ahead of time. A runtime request for unknown bytes throws a WebAssembly compile error.
+**Rewrite:** for an external module, use `TSN_V2_WASM="$PWD/path/to/file.wasm" tsn build src/main.ts`. Separate multiple paths with `:`. If the library reads the file at runtime, ship the same bytes and configure its loader to find them. A library that generates fresh modules at runtime needs a fallback.
 
 ## TSN1009 — V8-specific details
 **What:** reading `Error.prototype.stack` text, `%Debug` intrinsics, `v8` heap internals.
@@ -104,14 +102,11 @@ After:  `class Bytes { data: Uint8Array; extra = 1; constructor(n: number) { thi
 
 ## TSN2002 — class feature not supported yet
 **What:** a class member or form (accessor, private member, static block, decorator, class expression, constructor form, …) tsn cannot compile yet.
-Projects with `experimentalDecorators: true` use the embedded tsrs compiler for legacy class, method, field and parameter decorators.
-Set `emitDecoratorMetadata: true` when the framework needs runtime type information, and load its metadata implementation before decorated classes.
-The compiler checks original TypeScript, captures JavaScript in memory, and compiles it in the same invocation. No separate `tsc` or `tsrs` command is needed.
-A generated JavaScript path must not conflict with a sibling file. Move previous JavaScript output to a separate directory.
-TypeScript 5 projects relying on older defaults may need explicit strictness settings. The compiler preserves type errors.
-Standard ECMAScript decorators remain unsupported and `tsn check` reports each occurrence.
-**Why:** classes become fixed C structs with static dispatch. Some forms need dynamic objects. Standard decorators require a different runtime protocol from legacy TypeScript decorators.
-**Rewrite:** use plain methods and fields, move setup code into the constructor, or call the decorator's registration logic explicitly.
+Project TypeScript supports standard class and member decorators, including `context.addInitializer`, with the default settings or `target: "ESNext"`. The compiler checks the original TypeScript, then lowers decorators in memory with the embedded tsrs compiler. No separate `tsc` command is needed.
+Set `experimentalDecorators: true` for the legacy TypeScript protocol, including parameter decorators. Set `emitDecoratorMetadata: true` for legacy runtime type information and load the metadata implementation before decorated classes.
+Standard decorator metadata uses `Symbol.metadata`. Define it before the class if the application needs metadata and the runtime does not provide it.
+**Why:** the native backend requires decorators to be lowered before it compiles class bodies. Decorator syntax left in JavaScript or in a runtime dependency under `node_modules` is rejected even with type checking disabled.
+**Rewrite:** compile such dependencies to JavaScript with decorators lowered. Keep conflicting JavaScript output in a separate directory. A generated path must not shadow another file.
 Before: `const C = class { static { init(); } };`
 After:  `class C {}  init();`
 

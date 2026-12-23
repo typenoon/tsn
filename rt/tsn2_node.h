@@ -191,6 +191,35 @@ TSN2_FN TsnV __tsn2_null_object(void) {
 }
 // a lib feature that is not there yet: the explicit refusal (a catchable Error, tsn2_unsup), never a wrong result
 TSN2_FN TsnV __tsn2_unsupported(TsnV what) { char *w = tsn2_node_cstr(what); tsn2_unsup(w); free(w); return TSN2_UNDEF; }
+// Recognize built-ins without exports in this program, after all linked names have missed.
+// src/hir_creq.rs supplies a flat ASCII constant [max length + 32, (prefix policy, length + 32, name)...].
+TSN2_FN TsnV __tsn2_builtin_known(TsnV id, TsnV names) {
+  if (!tsn2_isstr(id) || !tsn2_isstr(names)) return TSN2_FALSE;
+  TsnStr2 *s = tsn2_s(id), *table = tsn2_s(names);
+  if (table->kind != TSN2_S1 || !table->len) return TSN2_FALSE;
+  uint32_t n = s->len, max = tsn2_s1p(table)[0];
+  if (!n || max < 32 || n > max - 32 + 5) return TSN2_FALSE;
+  uint32_t off;
+  TsnStr2 *f = tsn2_flat_at(s, &off);
+  if (off > f->len || n > f->len - off) return TSN2_FALSE;
+  bool prefixed = n >= 5 && tsn2_cu(f, off) == 'n' && tsn2_cu(f, off + 1) == 'o' &&
+                  tsn2_cu(f, off + 2) == 'd' && tsn2_cu(f, off + 3) == 'e' && tsn2_cu(f, off + 4) == ':';
+  if (prefixed) { off += 5; n -= 5; }
+  const uint8_t *t = tsn2_s1p(table);
+  for (uint32_t pos = 1; table->len - pos >= 2;) {
+    bool allowed = prefixed || t[pos] == '+';
+    uint32_t len = t[pos + 1] - 32u;
+    pos += 2;
+    if (len > table->len - pos) break;
+    if (allowed && n == len) {
+      uint32_t j = 0;
+      while (j < n && tsn2_cu(f, off + j) == t[pos + j]) j++;
+      if (j == n) return TSN2_TRUE;
+    }
+    pos += len;
+  }
+  return TSN2_FALSE;
+}
 // a compiler intrinsic (src/hir_creq.rs lowers every call of it): never called; defined for the natives check
 TSN2_FN TsnV __tsn2_builtin_module(TsnV id) { (void)id; return tsn2_unsup("__tsn2_builtin_module outside lib/node/process.ts"); return TSN2_UNDEF; }
 // throw Node's uvException for errno e (TS-side checks that end in a system error)

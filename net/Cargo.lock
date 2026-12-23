@@ -647,6 +647,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "idna",
  "libc",
  "libsqlite3-sys",
  "ring",

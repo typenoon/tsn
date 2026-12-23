@@ -1039,11 +1039,6 @@ TSN2_FN size_t tsn2_enc_len(TsnStr2 *s0, int enc) {
 // fatal: return NULL at the first error instead.
 // Two passes over the bytes, one copy: the first checks them and counts the units (and whether one is above 0xFF), the second
 // writes them into the string of the right size and encoding. ASCII is skipped / copied 8 bytes at a time.
-static inline size_t tsn2_ascii_run(const uint8_t *p, size_t i, size_t n) {
-  for (uint64_t w; i + 8 <= n; i += 8) { memcpy(&w, p + i, 8); if (w & 0x8080808080808080ull) break; }
-  while (i < n && p[i] < 0x80) i++;
-  return i;
-}
 // the code point of the sequence at p[*ip] (not ASCII), *ip moved past it; an invalid one is 0xFFFD and sets *bad
 static inline __attribute__((always_inline)) uint32_t tsn2_u8_seq(const uint8_t *p, size_t n, size_t *ip, bool *bad) {
   size_t i = *ip; uint32_t c = p[i], need, cp; uint8_t lo = 0x80, hi = 0xBF;

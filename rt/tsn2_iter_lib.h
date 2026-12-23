@@ -21,7 +21,7 @@ TSN2_FN void tsn2_iter_result_fail(TsnV r) {
 // `at` (in the C frame of the function that uses it: OOp::IterHere) or, NULL, a new heap one
 TSN2_FN TsnV tsn2_iter_generic_in(TsnIter2 *at, TsnV v) {
   TsnV m = tsn2_getk(v, tsn2_k_symiter); if (tsn2_pend) return TSN2_UNDEF;
-  if (tsn2_nullish(m) || !tsn2_isfn(m)) {
+  if (!tsn2_iscallable(m)) {
     tsn2_raise(1 /* TSN2_E_TYPE */, tsn2_isfn(v) ? "function is not iterable (cannot read property Symbol(Symbol.iterator))"
                                          : "object is not iterable (cannot read property Symbol(Symbol.iterator))");
     return TSN2_UNDEF;
@@ -74,8 +74,8 @@ TSN2_FN bool tsn2_gen_step(TsnV g, TsnV *out);
 // IteratorStep: false when done or on a raised exception (the record is then done: no close follows)
 TSN2_FN bool tsn2_iter_generic_step(TsnV itv) {
   TsnV next = TSN2_IT(itv)->keys;
-  if (!tsn2_isfn(next)) { tsn2_bad_cb(next); return false; }
-  if (tsn2_gen_plain(next, TSN2_IT(itv)->src)) {
+  if (!tsn2_iscallable(next)) { tsn2_bad_cb(next); return false; }
+  if (tsn2_isfn(next) && tsn2_gen_plain(next, TSN2_IT(itv)->src)) {
     TsnV v; if (!tsn2_gen_step(TSN2_IT(itv)->src, &v)) return false;
     tsn2_iter_setcur(itv, v);
     return true;
@@ -89,14 +89,33 @@ TSN2_FN bool tsn2_iter_generic_step(TsnV itv) {
   return true;
 }
 
+// IteratorClose(iterator, NormalCompletion(unused))
+TSN2_FN void tsn2_ih_close_normal(TsnV it) {
+  TsnV m = tsn2_getk(it, tsn2_k_return); if (tsn2_pend) return;
+  if (tsn2_nullish(m)) return;
+  if (!tsn2_iscallable(m)) { tsn2_bad_cb(m); return; }
+  TsnV r = tsn2_call(m, it, 0, NULL); if (tsn2_pend) return;
+  if (!tsn2_isobj(r)) tsn2_iter_result_fail(r);
+}
+
 // IteratorClose on a normal (break / return) completion: `return` is called, its result must be an object
 TSN2_FN void tsn2_iter_generic_close(TsnV itv) {
   TsnV it = TSN2_IT(itv)->src;
-  TsnV f = tsn2_getk(it, tsn2_k_return); if (tsn2_pend) return;
-  if (tsn2_nullish(f)) return;
-  if (!tsn2_isfn(f)) { tsn2_bad_cb(f); return; }
-  TsnV r = tsn2_call(f, it, 0, NULL); if (tsn2_pend) return;
-  if (!tsn2_isobj(r)) tsn2_iter_result_fail(r);
+  if (TSN2_IT(itv)->kind == TSN2_IT_COLL) {
+    TsnGetE2 *e = tsn2_getc_find(it, tsn2_k_return);
+    if (e && e->what == TSN2_GC_ABSENT) {
+      tsn2_iter_no_return_h = e->h;
+      tsn2_iter_no_return_epoch = e->ep;
+      return;
+    }
+  }
+  if (TSN2_IT(itv)->stk == TSN2_IT_STK_KV) {
+    // Even a getter can retain its receiver, so materialize before property access.
+    TsnCollIter2 *copy = (TsnCollIter2 *)tsn2_alloc(TSN2_GK_OBJ, sizeof(TsnCollIter2));
+    *copy = *(TsnCollIter2 *)tsn2_o(it);
+    it = tsn2_ov((TsnObj2 *)copy);
+  }
+  tsn2_ih_close_normal(it);
 }
 
 // IteratorClose on a throw completion: errors of `return` are dropped (the caller rethrows its own)
@@ -245,14 +264,6 @@ TSN2_FN TsnV tsn2_iter_result(TsnV v, bool done);   // tsn2_async.h
 TSN2_FN void tsn2_def_tag(TsnObj2 *o, const char *tag);   // tsn2_lib2.h
 TSN2_FN bool tsn2_setproto(TsnV ov, TsnV pv);   // tsn2_integ.h
 
-// IteratorClose(iterator, NormalCompletion(unused))
-TSN2_FN void tsn2_ih_close_normal(TsnV it) {
-  TsnV m = tsn2_getk(it, tsn2_k_return); if (tsn2_pend) return;
-  if (tsn2_nullish(m)) return;
-  if (!tsn2_iscallable(m)) { tsn2_bad_cb(m); return; }
-  TsnV r = tsn2_call(m, it, 0, NULL); if (tsn2_pend) return;
-  if (!tsn2_isobj(r)) tsn2_iter_result_fail(r);
-}
 // IteratorClose(iterator, ThrowCompletion(saved)): preserves original pending exception
 TSN2_FN void tsn2_ih_close_abrupt(TsnV it) {
   TsnV saved = tsn2_catch();
@@ -655,6 +666,23 @@ TSN2_FN void tsn2_iterator_proto_init(TsnObj2 *arriter) {   // called by tsn2_li
   tsn2_setproto(tsn2_ov(tsn2_colliter_proto), tsn2_ov(tsn2_iterator_proto));
   tsn2_setproto(tsn2_ov(tsn2_setiter_proto), tsn2_ov(tsn2_iterator_proto));
   tsn2_setproto(tsn2_ov(tsn2_reiter_proto), tsn2_ov(tsn2_iterator_proto));
+  // The iterator inherits @@iterator from %IteratorPrototype% and next from its own prototype.
+  // Remember both initial layouts and functions for the stack iterator guard.
+  TsnObj2 *q = tsn2_iterator_proto;
+  int i = tsn2_hc_find(q->hc, tsn2_k_symiter);
+  if (i < 0 || (q->hc->oflags & TSN2_HC_DICT) || q->hc->nkeys > q->hc->cap ||
+      (tsn2_hc_attr(q->hc, (uint32_t)i) & TSN2_A_ACC)) return;
+  for (int map = 0; map < 2; map++) {
+    TsnObj2 *p = map ? tsn2_colliter_proto : tsn2_setiter_proto;
+    TsnHC2 *h = p->hc;
+    if (h->proto != q || (h->oflags & TSN2_HC_DICT) || h->nkeys > h->cap || tsn2_hc_find(h, tsn2_k_symiter) >= 0) continue;
+    int j = tsn2_hc_find(h, tsn2_k_next);
+    if (j < 0 || (tsn2_hc_attr(h, (uint32_t)j) & TSN2_A_ACC)) continue;
+    TsnIterMethods2 *m = &tsn2_coll_methods[map];
+    *m = (TsnIterMethods2){ h, q->hc, (uint32_t)i, (uint32_t)j, q->s[i], p->s[j] };
+    tsn2_gc_root(&m->iter_fn);
+    tsn2_gc_root(&m->next_fn);
+  }
 }
 
 TSN2_FN TSN2_RCOLD void tsn2_iter_lib_init(void) {
@@ -665,8 +693,6 @@ TSN2_FN TSN2_RCOLD void tsn2_iter_lib_init(void) {
   tsn2_symtag_v = tsn2_getc(sc, "toStringTag"); tsn2_gc_root(&tsn2_symtag_v);
   tsn2_k_next = tsn2_iname("next"); tsn2_k_done = tsn2_iname("done");
   tsn2_k_value = tsn2_iname("value"); tsn2_k_return = tsn2_iname("return"); tsn2_k_throw = tsn2_iname("throw");
-  tsn2_obj_addkey_ap(tsn2_colliter_proto, tsn2_k_symiter, tsn2_closure(tsn2_iter_self, "[Symbol.iterator]", 0, NULL), TSN2_A_NOENUM);
-  tsn2_obj_addkey_ap(tsn2_setiter_proto, tsn2_k_symiter, tsn2_closure(tsn2_iter_self, "[Symbol.iterator]", 0, NULL), TSN2_A_NOENUM);
 }
 // called at the end of tsn2_init_async with the generator, async generator and array-iterator prototypes
 TSN2_VAR TsnObj2 *tsn2_asynciter_proto; TSN2_VAR TsnObj2 *tsn2_gen_protos[2]; TSN2_VAR TsnObj2 *tsn2_genfn_protos[2];

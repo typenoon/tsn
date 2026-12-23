@@ -389,10 +389,14 @@ TSN2_NATIVE(tsn2_strp_split) {
     if (tsn2_isregexp(sepv)) return tsn2_rxh.split(tsn2_sv(s), sepv, TSN2_ARG(1));
   }
   uint32_t lim = TSN2_ARG(1) == TSN2_UNDEF ? 0xFFFFFFFFu : tsn2_touint32(tsn2_tonum(TSN2_ARG(1)));
+  if (tsn2_pend) return TSN2_UNDEF;
+  // Separator coercion can run user code or throw even when the limit is zero.
+  TsnStr2 *sep = sepv == TSN2_UNDEF ? NULL : tsn2_tostr_s(sepv);
+  if (tsn2_pend) return TSN2_UNDEF;
   TsnV r = tsn2_new_arr(0, NULL);
   if (lim == 0) return r;
-  if (sepv == TSN2_UNDEF) { tsn2_arr_push1(r, tsn2_sv(s)); return r; }
-  TsnStr2 *sep = tsn2_flat(tsn2_tostr_s(sepv));
+  if (!sep) { tsn2_arr_push1(r, tsn2_sv(s)); return r; }
+  sep = tsn2_flat(sep);
   if (!sep->len) {
     for (uint32_t i = 0; i < s->len && tsn2_arr(r)->len < lim; i++) tsn2_arr_push1(r, tsn2_str_at(s, i));
     return r;

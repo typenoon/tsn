@@ -26,7 +26,7 @@ function dump(s: Snapshot): void {
   for (let i = 0; i < s.specifierCount; i++) {
     const spec = s.specifier(i);
     row("spec", [spec.node, ["import", "export", "dynamic", "require"].indexOf(spec.kind),
-      (spec.json ? 1 : 0) + (spec.textAttribute ? 2 : 0), spec.target]);
+      (spec.json ? 1 : 0) + (spec.textAttribute ? 2 : 0) + (spec.probeSubpath ? 4 : 0), spec.target]);
   }
   for (let i = 0; i < s.diagnosticCount; i++) {
     const d = s.diagnostic(i);

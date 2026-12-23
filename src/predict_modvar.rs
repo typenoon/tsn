@@ -53,7 +53,7 @@ pub(super) fn made_after_store(f: &mir::Func, at_entry: &[Option<FxHashSet<DeclI
 /// Per function: the first init (its place in the evaluation order) before whose end it can run. A function object or a direct call
 /// comes from code that names the function (`MakeClosure`, `FuncObj`, `CallDirect`), so a function that nothing run so far names
 /// cannot run, whatever the unknown calls do.
-pub(super) fn first_named(funcs: &[mir::Func], fidx: &FxHashMap<DeclId, u32>, inits: &[DeclId]) -> Vec<u32> {
+pub(crate) fn first_named(funcs: &[mir::Func], fidx: &FxHashMap<DeclId, u32>, inits: &[DeclId]) -> Vec<u32> {
     let mut first = vec![u32::MAX; funcs.len()];
     let mut st = Vec::new();
     for (k, id) in inits.iter().enumerate() {

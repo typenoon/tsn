@@ -7,12 +7,16 @@ use super::node::NodeBinding;
 use super::*;
 use crate::{nodelib, npm};
 
-/// Lower's memo of JavaScript modules' exports by name (export_in).
+/// ResolveExport state shared by JavaScript and TypeScript re-exports.
 #[derive(Default)]
 pub struct ExportCache {
     done: rustc_hash::FxHashMap<(String, String), Option<NodeBinding>>,
-    busy: rustc_hash::FxHashSet<(String, String)>,
-    cycles: u32,
+    /// One resolve set for the whole root lookup, including sibling stars.
+    seen: rustc_hash::FxHashSet<(String, String)>,
+    repeats: usize,
+    /// Unlike a missing name, a conflict in a nested star excludes the
+    /// name from the entire lookup, even when another branch supplies it.
+    ambiguous: bool,
 }
 
 impl Lower<'_> {
@@ -46,13 +50,29 @@ impl Lower<'_> {
     /// Export `name` of implementation module `f` (built-in: the checker's view of the lib TypeScript module;
     /// JavaScript: its syntax). Ok(None): not exported.
     pub(super) fn export_of(&mut self, n: P<Node>, f: P<SourceFile>, name: &str) -> Res<Option<NodeBinding>> {
-        self.export_in(n, f, name, 0)
+        self.resolve_export(n, f, name, false)
     }
 
-    fn js_export(&mut self, n: P<Node>, f: P<SourceFile>, name: &str, depth: u32) -> Res<Option<NodeBinding>> {
-        if depth > 64 {
-            return self.err(n, "a cycle of re-exports");
+    pub(super) fn namespace_has(&mut self, n: P<Node>, f: P<SourceFile>, name: &str) -> Res<bool> {
+        Ok(self.resolve_export(n, f, name, true)?.is_some())
+    }
+
+    /// Ambiguity omits a namespace key, but must reject a named import
+    /// instead of falling through to the checker's first declaration.
+    fn resolve_export(&mut self, n: P<Node>, f: P<SourceFile>, name: &str, enumerate: bool) -> Res<Option<NodeBinding>> {
+        let root = self.export_cache.seen.is_empty();
+        let result = self.export_in(n, f, name);
+        if root {
+            self.export_cache.seen.clear();
+            self.export_cache.repeats = 0;
+            if std::mem::take(&mut self.export_cache.ambiguous) && !enumerate && result.is_ok() {
+                return self.err(n, &format!("conflicting star exports for \"{name}\""));
+            }
         }
+        result
+    }
+
+    fn js_export(&mut self, n: P<Node>, f: P<SourceFile>, name: &str) -> Res<Option<NodeBinding>> {
         let has_mod = |s: P<Node>, k: Kind| s.modifiers().is_some_and(|m| m.nodes().iter().any(|x| x.kind() == k));
         let mut stars = Vec::new();
         for &s in f.as_node().statements() {
@@ -61,24 +81,25 @@ impl Lower<'_> {
                 Kind::FunctionDeclaration | Kind::ClassDeclaration if has_mod(s, Kind::ExportKeyword) && !npm::jsdoc_signature(s) => {
                     let own = if has_mod(s, Kind::DefaultKeyword) { "default".to_string() } else { s.name().map(|x| x.text().to_string()).unwrap_or_default() };
                     if own == name {
-                        return Ok(Some(NodeBinding::Decl(s)));
+                        return Ok(Some(NodeBinding::Decl(s, None)));
                     }
                 }
                 Kind::VariableStatement if has_mod(s, Kind::ExportKeyword) => {
                     for &d in s.as_variable_statement().declaration_list.as_variable_declaration_list().declarations.nodes() {
                         for b in pattern::binding_decls(d) {
                             if b.name().is_some_and(|x| x.text() == name) {
-                                return Ok(Some(NodeBinding::Decl(b)));
+                                return Ok(Some(NodeBinding::Decl(b, None)));
                             }
                         }
                     }
                 }
                 Kind::ExportAssignment if name == "default" && !s.as_export_assignment().is_export_equals() => {
-                    // `export default name`: the declaration name refers to (no module variable of its own, hir.rs)
-                    return match s.expression() {
-                        Some(x) if x.kind() == Kind::Identifier => self.js_local(n, f, x.text(), depth + 1),
-                        _ => Ok(Some(NodeBinding::Decl(s))),
-                    };
+                    if !self.module_vars.contains(&decl_id(f.file_name(), s))
+                        && let Some(x) = s.expression().filter(|e| e.kind() == Kind::Identifier)
+                    {
+                        return self.js_local(n, f, x.text());
+                    }
+                    return Ok(Some(NodeBinding::Decl(s, None)));
                 }
                 Kind::ExportDeclaration if !s.as_export_declaration().is_type_only() => {
                     let ed = s.as_export_declaration();
@@ -106,9 +127,9 @@ impl Lower<'_> {
                                 return match spec {
                                     Some(m) => {
                                         let t = self.js_target(n, f, m)?;
-                                        self.export_in(n, t, &local, depth + 1)
+                                        self.export_in(n, t, &local)
                                     }
-                                    None => self.js_local(n, f, &local, depth + 1),
+                                    None => self.js_local(n, f, &local),
                                 };
                             }
                         }
@@ -117,125 +138,153 @@ impl Lower<'_> {
                 _ => {}
             }
         }
-        // `export *` never re-exports "default"
-        if name != "default" {
-            for m in stars {
-                let t = self.js_target(n, f, m)?;
-                if let Some(b) = self.export_in(n, t, name, depth + 1)? {
-                    return Ok(Some(b));
-                }
-            }
-        }
-        Ok(None)
+        if name == "default" { return Ok(None); }
+        let targets = stars.into_iter().map(|m| self.js_target(n, f, m)).collect::<Res<Vec<_>>>()?;
+        self.star_binding(n, targets, name)
     }
 
-    fn export_in(&mut self, n: P<Node>, t: P<SourceFile>, name: &str, depth: u32) -> Res<Option<NodeBinding>> {
-        if self.npm.is_cjs(t) {
-            Ok(self.cjs_export(t, name))
-        } else if npm::is_js(t) {
-            // memoized per (module, name): `export *` graphs share modules (diamonds), so an unmemoized search is
-            // exponential; a module already being searched for the name is a star cycle (ResolveExport's resolveSet: null)
-            let key = (t.file_name().to_string(), name.to_string());
-            if let Some(r) = self.export_cache.done.get(&key) {
-                return Ok(r.clone());
+    /// Resolve all ordinary stars against the same set of visited pairs.
+    /// Compare binding identities, even when two builtins share the same implementation.
+    fn star_binding(&mut self, n: P<Node>, targets: Vec<P<SourceFile>>, name: &str) -> Res<Option<NodeBinding>> {
+        let mut found = None;
+        for t in targets {
+            let candidate = self.export_in(n, t, name)?;
+            if self.export_cache.ambiguous { return Ok(None); }
+            let Some(b) = candidate else { continue };
+            if matches!(&b, NodeBinding::Decl(d, _) if !self.has_export_storage(*d)) {
+                continue;
             }
-            if !self.export_cache.busy.insert(key.clone()) {
-                self.export_cache.cycles += 1;
+            if found.as_ref().is_some_and(|prev| prev != &b) {
+                self.export_cache.ambiguous = true;
                 return Ok(None);
             }
-            let cycles = self.export_cache.cycles;
-            let r = self.js_export(n, t, name, depth);
-            self.export_cache.busy.remove(&key);
-            let r = r?;
-            // (a miss that met a cycle depends on the search in progress: not cached)
-            if r.is_some() || self.export_cache.cycles == cycles {
-                self.export_cache.done.insert(key, r.clone());
-            }
-            Ok(r)
-        } else if nodelib::is_lib_file(t) {
-            Ok(self.node_export(t, name).map(NodeBinding::Decl))
-        } else {
-            self.ts_export(n, t, name, depth)
+            found = Some(b);
         }
+        Ok(found)
     }
 
-    /// Import / re-export declaration `d` names a user TypeScript module, and the checker resolved the binding to
-    /// declaration-file symbol `target`: the module's export reached through `export * from` a package (ts_export).
-    pub(super) fn ts_star_binding(&mut self, n: P<Node>, d: P<Node>, target: P<tsrs_ast::Symbol>) -> Res<Option<NodeBinding>> {
-        let missing = target.declarations().first().is_some_and(|&x| {
-            if tsrs_ast::get_source_file_of_node(x).is_some_and(|f| f.is_declaration_file()) {
-                return true;
-            }
-            if x.kind() == Kind::SourceFile {
-                return false;
-            }
-            let dfile = tsrs_ast::get_source_file_of_node(x).map(|f| f.file_name().to_string()).unwrap_or_default();
-            let id = decl_id(&dfile, x);
-            !self.module_vars.contains(&id) && !self.module_funcs.contains(&id)
-        });
-        if !missing {
+    fn export_in(&mut self, n: P<Node>, t: P<SourceFile>, name: &str) -> Res<Option<NodeBinding>> {
+        if let Some(d) = cts_assignment(t) {
+            return Ok(matches!(name, "default" | "module.exports").then_some(NodeBinding::Decl(d, None)));
+        }
+        if self.npm.is_cjs(t) {
+            return Ok(self.cjs_export(t, name));
+        }
+        let js = npm::is_js(t);
+        if !js && nodelib::is_lib_file(t) {
+            if self.node.private_exports(t).contains(&name) { return Ok(None); }
+            return Ok(self.node_export_symbol(t, name).map(|(s, d)| NodeBinding::Decl(d, Some(s))));
+        }
+        let key = (t.file_name().to_string(), name.to_string());
+        if let Some(r) = self.export_cache.done.get(&key) {
+            return Ok(r.clone());
+        }
+        // A cycle cuts only this branch. Retain the resolve set across
+        // siblings so a diamond reaching a cycle is searched just once.
+        let root = self.export_cache.seen.is_empty();
+        if !self.export_cache.seen.insert(key.clone()) {
+            self.export_cache.repeats += 1;
+            return Ok(None);
+        }
+        let r = if js { self.js_export(n, t, name) } else { self.ts_export(n, t, name) }?;
+        let cyclic = self.export_cache.repeats != 0;
+        if self.export_cache.ambiguous { return Ok(None); } // never cache a conflict as a missing binding
+        if root || !cyclic {
+            self.export_cache.done.insert(key, r.clone());
+        } else if matches!(&r, Some(NodeBinding::Decl(d, _)) if !self.has_export_storage(*d)) {
+            // In A -> B -> A, B may fall back to the checker's .d.ts.
+            // Keep searching A's other stars for the implementation.
+            return Ok(None);
+        }
+        // Descendants that encountered an open cycle depend on the caller.
+        // Never reuse such a partial result in another root lookup.
+        Ok(r)
+    }
+
+    /// The checker can point to a declaration file or a non-compiled `types` target.
+    fn has_export_storage(&self, d: P<Node>) -> bool {
+        let Some(file) = tsrs_ast::get_source_file_of_node(d) else { return false };
+        if file.is_declaration_file() || !vars::has_storage(d) { return false; }
+        if d.kind() == Kind::SourceFile { return true; }
+        let id = decl_id(file.file_name(), d);
+        self.module_vars.contains(&id) || self.module_funcs.contains(&id)
+    }
+
+    /// Recover runtime imports that the TypeScript alias alone cannot model.
+    pub(super) fn ts_import_binding(&mut self, n: P<Node>, d: P<Node>) -> Res<Option<NodeBinding>> {
+        if !matches!(d.kind(), Kind::ImportSpecifier | Kind::ExportSpecifier | Kind::ImportClause | Kind::NamespaceImport | Kind::NamespaceExport) {
             return Ok(None);
         }
         let Some(spec) = nodelib::alias_module_spec(d) else { return Ok(None) };
-        let name = match d.kind() {
-            Kind::ImportSpecifier | Kind::ExportSpecifier => d.property_name().or(d.name()).map(|x| x.text().to_string()).unwrap_or_default(),
-            Kind::ImportClause => "default".to_string(),
-            _ => return Ok(None),
-        };
-        let Some(t) = self.c.resolve_external_module_name_exported(spec, None).and_then(|sym| {
-            sym.declarations().iter().copied().find(|x| x.kind() == Kind::SourceFile && !x.as_source_file_p().is_declaration_file()).map(|x| x.as_source_file_p())
-        }) else {
-            return Ok(None);
-        };
-        if npm::is_js(t) {
+        let Some(m) = self.c.resolve_external_module_name_exported(spec, None) else { return Ok(None) };
+        let Some(t) = m.declarations().iter().copied()
+            .find(|x| x.kind() == Kind::SourceFile && !x.as_source_file_p().is_declaration_file())
+        else { return Ok(None) };
+        let f = t.as_source_file_p();
+        // The checker can follow export= to an object, function or primitive.
+        // ESM sees the wrapper for a namespace and the snapshot for a default.
+        if cts_assignment(f).is_some() {
+            // A static import *inside* .cts is lowered through require by
+            // tsc. It must not be given an ES module namespace.
+            if tsrs_ast::get_source_file_of_node(d).is_some_and(|file| file.file_name().ends_with(".cts")) {
+                return Ok(None);
+            }
+            if matches!(d.kind(), Kind::NamespaceImport | Kind::NamespaceExport) {
+                return Ok(Some(NodeBinding::Namespace(f)));
+            }
+            let id = d.property_name().or(d.name());
+            let name = if d.kind() == Kind::ImportClause { "default" } else if let Some(ref id) = id { id.text() } else { return Ok(None) };
+            return match self.export_of(n, f, name)? {
+                Some(b) => Ok(Some(b)),
+                None => self.err(n, &format!("module \"{}\" has no export named \"{name}\"", spec.text())),
+            };
+        }
+        // The checker keeps one symbol when several stars supply the same
+        // name. Its first path may be erased or bypass a default snapshot.
+        if !matches!(d.kind(), Kind::ImportSpecifier | Kind::ExportSpecifier) { return Ok(None); }
+        let Some(id) = d.property_name().or(d.name()) else { return Ok(None) };
+        let name = id.text();
+        if name == "default" || m.exports().and_then(|table| table.lookup(name))
+            .is_some_and(|s| !node::type_only_alias(self.c, s))
+        {
             return Ok(None);
         }
-        Ok(match self.ts_export(n, t, &name, 0)? {
-            Some(NodeBinding::Decl(x)) if tsrs_ast::get_source_file_of_node(x).is_some_and(|f| f.is_declaration_file()) => None,
-            b => b,
-        })
+        self.export_of(n, f, name)
     }
 
-    /// Export `name` of the user's TypeScript module `f`. The checker's export symbol, except where the export comes
-    /// from a module Node's resolution loads (an npm package's JavaScript): the checker resolves those to the package's
-    /// `.d.ts`, so the binding is linked like an import (`node_binding`), and `export * from "pkg"` is searched in the
-    /// package's JavaScript.
-    fn ts_export(&mut self, n: P<Node>, f: P<SourceFile>, name: &str, depth: u32) -> Res<Option<NodeBinding>> {
-        if depth > 64 {
-            return self.err(n, "a cycle of re-exports");
-        }
+    /// Resolve explicit exports before stars. The checker supplies candidate
+    /// names, but only value re-exports can provide a binding at runtime.
+    fn ts_export(&mut self, n: P<Node>, f: P<SourceFile>, name: &str) -> Res<Option<NodeBinding>> {
         let Some(m) = self.c.get_symbol_of_node_exported(f.as_node()) else { return Ok(None) };
-        let Some(s) = self.c.try_get_member_in_module_exports(name, m) else { return Ok(None) };
-        if s.flags().intersects(tsrs_ast::SymbolFlags::Alias)
-            && let Some(b) = self.node_binding(n, s)?
-        {
-            return Ok(Some(b));
+        if let Some(s) = m.exports().and_then(|table| table.lookup(name)) {
+            if s.flags().intersects(tsrs_ast::SymbolFlags::Alias)
+                && let Some(b) = self.node_binding(n, s)?
+            {
+                return Ok(Some(b));
+            }
+            if !node::type_only_alias(self.c, s) {
+                let target = self.aliased_symbol(s);
+                if target.flags().intersects(tsrs_ast::SymbolFlags::Value)
+                    && let Some(d) = vars::value_decl(target)
+                    && vars::has_storage(d)
+                {
+                    return Ok(Some(if d.kind() == Kind::SourceFile && !d.as_source_file_p().is_declaration_file() {
+                        NodeBinding::Namespace(d.as_source_file_p())
+                    } else {
+                        NodeBinding::Decl(d, None)
+                    }));
+                }
+            }
         }
-        let as_binding = |d: P<Node>| {
-            if d.kind() == Kind::SourceFile && !d.as_source_file_p().is_declaration_file() {
-                NodeBinding::Namespace(d.as_source_file_p())
-            } else {
-                NodeBinding::Decl(d)
-            }
-        };
-        let decl = self.node_export(f, name);
-        // a declaration-file binding (or a binding from a non-compiled file such as a `"types"` `#imports` target)
-        // reached through `export *`: find the star target that provides it at run time
-        let missing = decl.is_some_and(|d| {
-            if tsrs_ast::get_source_file_of_node(d).is_some_and(|x| x.is_declaration_file()) {
-                return true;
-            }
-            if d.kind() == Kind::SourceFile {
-                return false;
-            }
-            let dfile = tsrs_ast::get_source_file_of_node(d).map(|x| x.file_name().to_string()).unwrap_or_default();
-            let id = decl_id(&dfile, d);
-            !self.module_vars.contains(&id) && !self.module_funcs.contains(&id)
-        });
-        if !missing || name == "default" {
-            return Ok(decl.map(as_binding));
-        }
-        // a declaration-file binding reached through `export *`: the star target that provides it at run time
+        if name == "default" { return Ok(None); }
+        // @types/node can omit a real value. Its absence is not evidence
+        // that no runtime star provides the name.
+        let targets = self.value_star_targets(f);
+        self.star_binding(n, targets, name)
+    }
+
+    pub(super) fn value_star_targets(&mut self, f: P<SourceFile>) -> Vec<P<SourceFile>> {
+        let mut targets = Vec::new();
         for &st in f.as_node().statements() {
             if st.kind() != Kind::ExportDeclaration || st.as_export_declaration().is_type_only() || st.as_export_declaration().export_clause.is_some() {
                 continue;
@@ -248,13 +297,9 @@ impl Lower<'_> {
                     sym.declarations().iter().copied().find(|d| d.kind() == Kind::SourceFile && !d.as_source_file_p().is_declaration_file()).map(|d| d.as_source_file_p())
                 }),
             };
-            if let Some(t) = target
-                && let Some(b) = self.export_in(n, t, name, depth + 1)?
-            {
-                return Ok(Some(b));
-            }
+            targets.extend(target);
         }
-        Ok(decl.map(as_binding))
+        targets
     }
 
     /// The module specifier `m` of JavaScript file `f` names.
@@ -268,15 +313,15 @@ impl Lower<'_> {
 
     /// A top-level binding `local` of JavaScript file `f` (`export { local as x }`): its declaration, or what an import
     /// binding of that name links to.
-    fn js_local(&mut self, n: P<Node>, f: P<SourceFile>, local: &str, depth: u32) -> Res<Option<NodeBinding>> {
+    fn js_local(&mut self, n: P<Node>, f: P<SourceFile>, local: &str) -> Res<Option<NodeBinding>> {
         for &s in f.as_node().statements() {
             match s.kind() {
-                Kind::FunctionDeclaration | Kind::ClassDeclaration if s.name().is_some_and(|x| x.text() == local) && !npm::jsdoc_signature(s) => return Ok(Some(NodeBinding::Decl(s))),
+                Kind::FunctionDeclaration | Kind::ClassDeclaration if s.name().is_some_and(|x| x.text() == local) && !npm::jsdoc_signature(s) => return Ok(Some(NodeBinding::Decl(s, None))),
                 Kind::VariableStatement => {
                     for &d in s.as_variable_statement().declaration_list.as_variable_declaration_list().declarations.nodes() {
                         for b in pattern::binding_decls(d) {
                             if b.name().is_some_and(|x| x.text() == local) {
-                                return Ok(Some(NodeBinding::Decl(b)));
+                                return Ok(Some(NodeBinding::Decl(b, None)));
                             }
                         }
                     }
@@ -294,7 +339,7 @@ impl Lower<'_> {
                             _ => {}
                         }
                         let t = self.js_target(n, f, m)?;
-                        return self.imported(n, t, "default", m, depth);
+                        return self.imported(n, t, "default", m);
                     }
                     let Some(nb) = clause.as_import_clause().named_bindings() else { continue };
                     if nb.kind() == Kind::NamespaceImport {
@@ -307,7 +352,7 @@ impl Lower<'_> {
                         if e.name().is_some_and(|x| x.text() == local) {
                             let imported = e.property_name().or(e.name()).map(|x| x.text().to_string()).unwrap_or_default();
                             let t = self.js_target(n, f, m)?;
-                            return self.imported(n, t, &imported, m, depth);
+                            return self.imported(n, t, &imported, m);
                         }
                     }
                 }
@@ -317,11 +362,14 @@ impl Lower<'_> {
         Ok(None)
     }
 
-    fn imported(&mut self, n: P<Node>, t: P<SourceFile>, name: &str, m: P<Node>, depth: u32) -> Res<Option<NodeBinding>> {
-        match self.export_in(n, t, name, depth)? {
+    fn imported(&mut self, n: P<Node>, t: P<SourceFile>, name: &str, m: P<Node>) -> Res<Option<NodeBinding>> {
+        let start = self.export_cache.repeats;
+        match self.export_in(n, t, name)? {
             Some(b) => Ok(Some(b)),
             // a built-in module without a `default` export: its namespace (hir_node.rs)
             None if name == "default" && nodelib::is_lib_file(t) => Ok(Some(NodeBinding::Namespace(t))),
+            // `import { x }; export { x }` forwards a back edge just like a direct re-export.
+            None if self.export_cache.repeats > start => Ok(None),
             None => self.err(n, &format!("module \"{}\" has no export named \"{name}\"", m.text())),
         }
     }

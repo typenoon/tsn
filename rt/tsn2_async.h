@@ -27,6 +27,10 @@ typedef struct TsnGFrame2 {
   uint32_t nw;      // the frame's size in words (the cards tsn2_gframe_run dirties; the trace of a generator's frame)
   TsnSlot2 s[];
 } TsnGFrame2;
+// Only for the embedded frame of a synchronous generator. Its completion is terminal.
+static inline bool tsn2_gen_frame_done(const void *fr) {
+  return ((const TsnGFrame2 *)fr)->gstate == 3;
+}
 // the frame of an async function / async generator: what only they need (their reaction to an await, the result promise or
 // the request queue), then the frame. A generator's frame has none of it: 40 bytes less in every generator object (yaml
 // makes 2.9 million of them, half of what it allocates; REPORT-v2bun round 7). The block starts at r: the await's reaction,
@@ -143,7 +147,7 @@ TSN2_FN void tsn2_gen_trace(void *p) {
   tsn2_visit_inline(o, cap);
   TsnGFrame2 *fr = (TsnGFrame2 *)tsn2_hidden(o);
   if ((void *)fr != (void *)&o->s[cap + 1]) { tsn2_visit_p((void **)(void *)&o->s[cap]); return; }
-  if (fr->gstate == 3) return;   // completed generator: frame is never read again
+  if (tsn2_gen_frame_done(fr)) return;
   if (fr->env) tsn2_gc_conservative((uint64_t)(uintptr_t)fr->env);
   tsn2_visit_v(&fr->this_);
   TsnV *w = (TsnV *)(void *)fr;
@@ -339,12 +343,40 @@ TSN2_FN bool tsn2_gen_close_fast(TsnV g) {
   fr->gstate = fr->why == 1 ? 1 : 3;
   return true;
 }
+// Prove a built-in data method without invoking an accessor. In particular,
+// a custom @@iterator can select a different object to step and close.
+TSN2_NATIVE(tsn2_return_this);  // tsn2_lib2.h
+static inline TsnCode2 tsn2_iter_method(TsnV v, TsnStr2 *k) {
+  TsnGetE2 *e = tsn2_getc_find(v, k);
+  if (!e) return NULL;
+  TsnV fn;
+  if (e->what == TSN2_GC_OWN) fn = *tsn2_slot(tsn2_o(v), e->j);
+  else if (e->what == TSN2_GC_PROTO) fn = *e->p;
+  else return NULL;
+  return tsn2_isfn(fn) ? ((TsnFn2 *)tsn2_o(fn))->code : NULL;
+}
+TSN2_FN TsnV tsn2_coll_fast_record(TsnV v) {
+  TsnHC2 *h = tsn2_o(v)->hc;
+  if (h->kind == TSN2_K_MAP || h->kind == TSN2_K_SET) {
+    bool map = h->kind == TSN2_K_MAP;
+    if (tsn2_grp_coll && tsn2_iter_method(v, tsn2_k_symiter) != (map ? tsn2_mapp_entries : tsn2_setp_values)) return TSN2_UNDEF;
+    TsnObj2 *proto = map ? tsn2_colliter_proto : tsn2_setiter_proto;
+    if (tsn2_iter_method(tsn2_ov(proto), tsn2_k_next) != tsn2_colliter_next) return TSN2_UNDEF;
+    return tsn2_coll_iter((TsnColl2 *)tsn2_o(v), map ? 2 : 1);
+  }
+  if (h->kind == TSN2_K_COLLITER) {
+    TsnCode2 select = tsn2_iter_method(v, tsn2_k_symiter);
+    if ((select == tsn2_iter_self || select == tsn2_return_this) && tsn2_iter_method(v, tsn2_k_next) == tsn2_colliter_next)
+      return v;
+  }
+  return TSN2_UNDEF;
+}
 TSN2_FN TsnV tsn2_get_iterator(TsnV v) {
   if (tsn2_isarr(v)) return tsn2_iter_new(v, TSN2_IT_ARRAY);
   if (tsn2_isstr(v)) return tsn2_iter_new(v, TSN2_IT_STRING);
   if (tsn2_isobj(v)) {
     if (tsn2_o(v)->hc == tsn2_gen_hc && tsn2_gen_iter_plain()) return tsn2_iter_new(v, TSN2_IT_GEN);
-    TsnV ci = tsn2_coll_iterable(v);
+    TsnV ci = tsn2_coll_fast_record(v);
     if (ci != TSN2_UNDEF) return tsn2_iter_new(ci, TSN2_IT_COLL);
     return tsn2_iter_generic(v);
   }
@@ -366,7 +398,7 @@ TSN2_FN __attribute__((noinline)) TsnV tsn2_get_iterator_other(TsnIter2 *it, Tsn
 #ifdef TSN2_MULTI
     if (h == tsn2_arr_root || h->kind == TSN2_K_ARRAY) { TsnV r = tsn2_iter_init(it, v, TSN2_IT_ARRAY); it->stk = 1; return r; }
 #endif
-    TsnV ci = tsn2_coll_iterable(v);
+    TsnV ci = tsn2_coll_fast_record(v);
     if (ci != TSN2_UNDEF) { TsnV r = tsn2_iter_init(it, ci, TSN2_IT_COLL); it->stk = 1; return r; }
     return tsn2_iter_generic_in(it, v);
   }
@@ -1515,7 +1547,7 @@ TSN2_FN void tsn2_init_async(void) {
   tsn2_init_iter();
   tsn2_immediate_hc = tsn2_kind_root(TSN2_K_ARRITER + 2, mp);
   // Promise
-  TsnHC2 *pph = tsn2_hc_new(); pph->cap = 8;
+  TsnHC2 *pph = tsn2_hc_newroot(8, TSN2_K_PLAIN, tsn2_object_proto);
   tsn2_prom_proto = tsn2_obj_alloc(pph);
   tsn2_prom_hc = tsn2_kind_root(TSN2_K_PROMISE, tsn2_prom_proto); tsn2_prom_hc->cap = 1;   // TsnPromObj2
   TsnV pc = tsn2_closure_c(tsn2_promise_call, tsn2_promise_construct, 0, "Promise", 0, NULL);

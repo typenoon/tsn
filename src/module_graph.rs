@@ -1,4 +1,5 @@
 //! Normalized literal edges from the compiler's live module tables.
+use crate::module_components::{CycleEvent, evaluation_events};
 use crate::{compile, nodelib, npm, resolve, snapshot};
 use std::io::{BufRead, BufReader, BufWriter, Error, Read, Result, Write};
 use std::path::Path;
@@ -77,13 +78,13 @@ fn reference(
     use compile::ImportTarget;
     for &file in sources {
         let from = quote(file.file_name());
-        for (spec, loader, kind) in snapshot::literal_sites(file) {
+        for (spec, loader, kind) in snapshot::literal_sites(checker, file) {
             let text = spec.text();
             let required;
             let required_builtin;
             let imported;
             let (label, target) = if loader == resolve::Kind::Require {
-                if !npm.is_cjs(file) {
+                if !npm.is_cjs(file) && !file.file_name().ends_with(".cts") {
                     continue;
                 }
                 required = npm.required(file.file_name(), text);
@@ -129,21 +130,64 @@ fn reference(
     Ok(())
 }
 
+pub struct Plan {
+    pub roots: Vec<u32>,
+    pub skip_startup: bool,
+    pub order: Vec<u32>,
+}
+
+pub struct CheckedGraph {
+    pub ranks: Vec<usize>,
+    pub exposed: Vec<bool>,
+    pub events: Vec<Vec<CycleEvent>>,
+}
+
+fn indices(out: &mut Vec<u8>, row: &[u32]) -> Result<()> {
+    out.push(b'[');
+    for (j, v) in row.iter().enumerate() {
+        if j != 0 { out.push(b','); }
+        write!(out, "{v}")?;
+    }
+    out.push(b']');
+    Ok(())
+}
+
 // The general TSNS snapshot includes entire source files, diagnostics and type
 // strings. Send only the syntax facts and checker fallback needed by graph.ts.
-// In particular, do not send the live npm table or any Rust runtime answers.
-fn request(checker: &mut Checker, sources: &[P<SourceFile>]) -> Result<Vec<u8>> {
+// In particular, do not send the live npm table or per-site answers or component ranks.
+fn request(checker: &mut Checker, sources: &[P<SourceFile>], npm: &npm::Modules, emitted: &[P<SourceFile>], deps: &[Vec<u32>], plans: &[Plan]) -> Result<Vec<u8>> {
+    let emitted: rustc_hash::FxHashSet<_> = emitted.iter().copied().collect();
     let ids: rustc_hash::FxHashMap<_, _> =
         sources.iter().enumerate().map(|(i, f)| (f.file_name(), i)).collect();
-    let mut out = vec![b'['];
+    let mut out = br#"{"files":["#.to_vec();
     for (i, &file) in sources.iter().enumerate() {
         if i != 0 {
             out.push(b',');
         }
         let path = quote(file.file_name());
         let esm = npm::has_esm_syntax(file);
-        write!(out, r#"{{"path":{path},"esmSyntax":{esm},"sites":["#)?;
-        for (j, (spec, loader, kind)) in snapshot::literal_sites(file).enumerate() {
+        let runtime = emitted.contains(&file);
+        let decorated = crate::decorators::first(file).is_some();
+        write!(out, r#"{{"path":{path},"esmSyntax":{esm},"runtime":{runtime},"decorated":{decorated},"#)?;
+        // Give the helper the emit inputs. It reconstructs the mapping
+        // between the original checker sites and the virtual JS files.
+        if let Some(source) = crate::decorators::source(file.file_name()) {
+            let format = match source.format {
+                Some(resolve::Format::Esm) => r#""esm""#,
+                Some(resolve::Format::Cjs) => r#""cjs""#,
+                _ => "null",
+            };
+            write!(out, r#""emit":{{"source":{},"format":{format},"imports":["#, quote(&source.path))?;
+            let mut imports: Vec<_> = source.imports.iter().collect();
+            imports.sort_unstable();
+            for (j, (spec, target)) in imports.into_iter().enumerate() {
+                if j != 0 { out.push(b','); }
+                write!(out, "[{},{}]", quote(spec), quote(target))?;
+            }
+            out.extend_from_slice(b"]},");
+        }
+        out.extend_from_slice(br#""sites":["#);
+        for (j, (spec, loader, kind)) in snapshot::literal_sites(checker, file).enumerate() {
             if j != 0 {
                 out.push(b',');
             }
@@ -151,19 +195,32 @@ fn request(checker: &mut Checker, sources: &[P<SourceFile>]) -> Result<Vec<u8>> 
                 .flatten()
                 .and_then(|f| ids.get(f.file_name()).copied())
                 .unwrap_or(u32::MAX as usize);
-            let flags = spec.parent().map_or(0, snapshot::attributes);
+            let flags = snapshot::site_flags(spec, kind, npm.ts_subpaths.contains(file.file_name()));
             let start = spec.loc().source_pos().unwrap_or(u32::MAX);
             let end = spec.loc().source_end().unwrap_or(u32::MAX);
             let kind = KINDS[kind as usize];
             let loader = if loader == resolve::Kind::Require { "require" } else { "import" };
             let text = quote(spec.text());
             write!(out, r#"{{"start":{start},"end":{end},"kind":"{kind}","loader":"{loader}","#)?;
-            write!(out, r#""text":{text},"target":{target},"json":{},"textAttribute":{}}}"#,
-                flags & 1 != 0, flags & 2 != 0)?;
+            write!(out, r#""text":{text},"target":{target},"json":{},"textAttribute":{},"probeSubpath":{}}}"#,
+                flags & 1 != 0, flags & 2 != 0, flags & 4 != 0)?;
         }
         out.extend_from_slice(b"]}");
     }
-    out.push(b']');
+    // Send only ordered adjacency and the roots, never the expected postorders.
+    out.extend_from_slice(br#"],"deps":["#);
+    for (i, row) in deps.iter().enumerate() {
+        if i != 0 { out.push(b','); }
+        indices(&mut out, row)?;
+    }
+    out.extend_from_slice(br#"],"plans":["#);
+    for (i, plan) in plans.iter().enumerate() {
+        if i != 0 { out.push(b','); }
+        out.extend_from_slice(br#"{"roots":"#);
+        indices(&mut out, &plan.roots)?;
+        write!(out, r#","skipStartup":{}}}"#, plan.skip_startup)?;
+    }
+    out.extend_from_slice(b"]}");
     Ok(out)
 }
 
@@ -183,20 +240,91 @@ fn expect_row(reader: &mut impl BufRead, fields: &[(&str, String)], location: &s
     Ok(())
 }
 
+fn check_orders(
+    reader: &mut impl BufRead, plans: &[Plan], deps: &[Vec<u32>], ranks: &[usize],
+    watch: impl Fn(u32) -> bool,
+) -> Result<Vec<Vec<CycleEvent>>> {
+    use CycleEvent::{Commit, Enter};
+    use std::fmt::Write as _;
+    let mut schedules = Vec::with_capacity(plans.len());
+    for (i, plan) in plans.iter().enumerate() {
+        let mut line = String::from("TSN-ORDER/1");
+        for id in &plan.order {
+            write!(&mut line, " {id}").unwrap();
+        }
+        line.push('\n');
+        expect_row(reader, &[("order", line)], &format!("evaluation plan {}", i + 1))?;
+
+        // Check the complete schedule, including unobserved members. The
+        // helper groups entries by component. Our independent DFS uses one
+        // pending stack. Match canonical bytes before keeping the projection
+        // used by lowering, without parsing untrusted offsets as indices.
+        let order: Vec<_> = plan.order.iter().map(|&id| id as usize).collect();
+        let roots: Vec<_> = plan.roots.iter().map(|&id| id as usize).collect();
+        let mut keep = vec![false; order.len()];
+        let events = evaluation_events(deps, ranks, &order, &roots, |member, multi| {
+            // Only later loads need to replay a whole component's failure.
+            keep[member] = (i != 0 && multi) || watch(plan.order[member]);
+            true
+        });
+        let mut line = String::from("TSN-EVENTS/1");
+        let mut selected = Vec::new();
+        for event in events {
+            let (sign, at, member) = match event {
+                Enter { at, member } => ('+', at, member),
+                Commit { at, member } => ('-', at, member),
+            };
+            write!(&mut line, " {sign}{at}:{member}").unwrap();
+            if keep[member] { selected.push(event); }
+        }
+        line.push('\n');
+        expect_row(reader, &[("events", line)], &format!("evaluation events for plan {}", i + 1))?;
+        schedules.push(selected);
+    }
+    Ok(schedules)
+}
+
+// TypeScript uses individual edges. Check its answer against whole component
+// spans on each verified walk before trusting either a set or a cleared bit.
+fn read_exposed(reader: &mut impl BufRead, deps: &[Vec<u32>], ranks: &[usize], plans: &[Plan]) -> Result<Vec<bool>> {
+    const PREFIX: &[u8] = b"TSN-EXPOSED/1 ";
+    let mut line = Vec::new();
+    let size = PREFIX.len() + deps.len() + 1;
+    reader.take(size as u64).read_until(b'\n', &mut line)?;
+    if line.len() != size || !line.starts_with(PREFIX) || !line.ends_with(b"\n") {
+        return Err(Error::other("invalid module exposure certificate"));
+    }
+    let mut expected = vec![false; deps.len()];
+    for plan in plans {
+        let order: Vec<_> = plan.order.iter().map(|&id| id as usize).collect();
+        crate::module_components::mark_exposed(deps, ranks, &order, |i| expected[i] = true);
+    }
+    line[PREFIX.len()..size - 1].iter().enumerate().map(|(i, &bit)| {
+        if bit != b'0' + u8::from(expected[i]) {
+            return Err(Error::other(format!("module exposure mismatch at vertex {i}")));
+        }
+        Ok(bit == b'1')
+    }).collect()
+}
+
 pub fn cross_check(
     helper: &Path,
     checker: &mut Checker,
     files: &[P<SourceFile>],
     lib: &nodelib::Lib,
     npm: &npm::Modules,
-) -> Result<()> {
+    emitted: &[P<SourceFile>],
+    deps: &[Vec<u32>],
+    plans: &[Plan],
+    watch: impl Fn(u32) -> bool,
+) -> Result<CheckedGraph> {
     let sources = sources(files);
-    let input = request(checker, &sources)?;
+    let input = request(checker, &sources, npm, emitted, deps, plans)?;
     // Always use a prebuilt executable, never invoke a nested build. Clear
     // inherited compiler controls (including CHECK) even for a wrapper.
     let helper = helper.canonicalize().map_err(|e| Error::other(format!("cannot locate helper: {e}")))?;
     let mut child = Command::new(helper)
-        .arg("--check-v1")
+        .arg("--check-v2")
         .arg(nodelib::lib_dir())
         .env_clear()
         .stdin(Stdio::piped())
@@ -213,30 +341,99 @@ pub fn cross_check(
         expect_row(&mut reader, fields, &format!("edge {count} in {location}"))
     }).and_then(|()| {
         // Require an explicit trailer even for a program with no edges.
-        let trailer = [("count", format!("TSN-GRAPH/1 {count}\n"))];
+        let trailer = [("count", format!("TSN-GRAPH/2 {count}\n"))];
         expect_row(&mut reader, &trailer, &format!("trailer after edge {count}"))?;
+        let ranks = crate::module_components::read_ranks(&mut reader, deps)?;
+        let events = check_orders(&mut reader, plans, deps, &ranks, watch)?;
+        let exposed = read_exposed(&mut reader, deps, &ranks, plans)?;
         if !reader.fill_buf()?.is_empty() {
             return Err(Error::other(format!("unexpected output after {count} edges")));
         }
-        Ok(())
+        Ok(CheckedGraph { ranks, exposed, events })
     });
     if checked.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
     let sent = writer.join().map_err(|_| Error::other("input writer failed"))?;
-    checked?;
+    let graph = checked?;
     if !status.success() {
         return Err(Error::other(format!("helper failed ({status})")));
     }
     sent?;
     eprintln!("tsn: module graph cross-check passed (files={}, edges={count})", sources.len());
-    Ok(())
+    eprintln!("tsn: verified module components (modules={})", graph.ranks.len());
+    eprintln!("tsn: verified module evaluation order (plans={})", plans.len());
+    eprintln!("tsn: verified module evaluation events (plans={})", graph.events.len());
+    eprintln!("tsn: verified early module reads (exposed={})", graph.exposed.iter().filter(|&&b| b).count());
+    Ok(graph)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposure_includes_siblings_and_unions_separate_walks() {
+        // 0 visits 1 then 2. A callback from 1 through 0 can read 2.
+        // 3 was skipped at startup and exposed only on the lazy walk.
+        let deps = [vec![1, 2], vec![0], vec![], vec![0, 3], vec![]];
+        let ranks = crate::module_components::native_ranks(&deps);
+        let plans = [
+            Plan { roots: vec![0], skip_startup: false, order: vec![1, 2, 0] },
+            Plan { roots: vec![3], skip_startup: true, order: vec![3] },
+        ];
+        let read = |s: &str| read_exposed(&mut s.as_bytes(), &deps, &ranks, &plans);
+        assert_eq!(read("TSN-EXPOSED/1 11110\n").unwrap(), [true, true, true, true, false]);
+        for bad in ["11110", "1111\n", "111100\n", "11110\r\n", "11010\n", "11100\n", "11111\n", "1111x\n"] {
+            assert!(read(&format!("TSN-EXPOSED/1 {bad}")).is_err());
+        }
+        assert!(read("TSN-EXPOSED/2 11110\n").is_err());
+        assert!(read_exposed(&mut &b"TSN-EXPOSED/1 \n"[..], &[], &[], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn orders_require_exact_ids_and_one_line_per_plan_even_when_empty() {
+        let deps = [vec![1], vec![2], vec![]];
+        let ranks = [0, 1, 2];
+        let plans = [
+            Plan { roots: vec![0], skip_startup: false, order: vec![2, 1, 0] },
+            Plan { roots: vec![1], skip_startup: true, order: vec![] },
+        ];
+        let read = |r: &mut &[u8]| check_orders(r, &plans, &deps, &ranks, |_| false);
+        let events = "TSN-EVENTS/1 +0:2 +0:1 +0:0 -1:0 -2:1 -3:2\n";
+        let rows = format!("TSN-ORDER/1 2 1 0\n{events}TSN-ORDER/1\nTSN-EVENTS/1\n");
+        let input = format!("{rows}extra");
+        let mut valid = input.as_bytes();
+        assert_eq!(read(&mut valid).unwrap(), [vec![], vec![]]);
+        assert_eq!(valid, b"extra");
+        for bad in ["1 2 0", "2 1 0 0", "2 0", "2 01 0", "2 1 0 "] {
+            assert!(read(&mut rows.replace("2 1 0", bad).as_bytes()).is_err());
+        }
+        for bad in ["-0:2", "+0:1", "+0:02", "+00:2", "+0:9999999999999", "+1:2", "+0:2 ", ""] {
+            assert!(read(&mut rows.replace("+0:2", bad).as_bytes()).is_err());
+        }
+        for end in 0..rows.len() { assert!(read(&mut &rows.as_bytes()[..end]).is_err()); }
+    }
+
+    #[test]
+    fn identical_postorders_can_have_different_entry_times() {
+        use CycleEvent::{Commit, Enter};
+        let deps = [vec![], vec![0]];
+        let plans = [
+            Plan { roots: vec![0, 1], skip_startup: false, order: vec![0, 1] },
+            Plan { roots: vec![1], skip_startup: false, order: vec![0, 1] },
+        ];
+        let roots = "TSN-ORDER/1 0 1\nTSN-EVENTS/1 +0:0 -1:0 +1:1 -2:1\n";
+        let load = "TSN-ORDER/1 0 1\nTSN-EVENTS/1 +0:1 +0:0 -1:0 -2:1\n";
+        let read = |s: &str| check_orders(&mut s.as_bytes(), &plans, &deps, &[1, 0], |v| v == 1);
+        assert_eq!(read(&format!("{roots}{load}")).unwrap(), [
+            vec![Enter { at: 1, member: 1 }, Commit { at: 2, member: 1 }],
+            vec![Enter { at: 0, member: 1 }, Commit { at: 2, member: 1 }],
+        ]);
+        assert!(read(&format!("{roots}{roots}")).is_err());
+        assert!(read(&format!("{load}{roots}")).is_err());
+    }
 
     #[test]
     fn wire_strings_match_json_stringify() {
