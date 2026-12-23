@@ -15,6 +15,7 @@ declare function __tsn2_sab_len(ab: unknown): number;
 declare function __tsn2_anyab_len(ab: unknown): number;
 declare function __tsn2_ta_new(nt: unknown, ek: number, a: unknown, b: unknown, c: unknown): any;
 declare function __tsn2_ta_view(nt: unknown, ek: number, ab: unknown, byteOffset: number, len: number): any;
+declare function __tsn2_ta_plain_from(v: unknown, values: unknown): boolean;
 declare function __tsn2_ta_len_init(f: unknown): void;
 declare function __tsn2_ta_len(v: unknown): number;
 declare function __tsn2_ta_off(v: unknown): number;
@@ -121,6 +122,13 @@ export class TypedArray {
     const C: any = this;
     if (typeof C !== "function") throw new TypeError(plainText(C) + " is not a constructor");
     if (mapfn !== undefined && typeof mapfn !== "function") throw new TypeError(typedText(mapfn) + " is not a function");
+    // With the ordinary iterator and an intrinsic same-kind target, no user code can
+    // observe the intermediate list. Copy the view (including NaN payloads) directly.
+    if (mapfn === undefined && __tsn2_is_view(source)) {
+      const ek = __tsn2_ta_ek(source);
+      if (ek < 9 && C === NUMERIC_CTORS[ek] && __tsn2_ta_plain_from(source, taValuesMethod))
+        return __tsn2_ta_new(C, ek, source, undefined, undefined);
+    }
     const vals = Array.from(source as ArrayLike<unknown>);   // iterable or array-like; V8's message for null / undefined
     const r = new C(vals.length);
     for (let i = 0; i < vals.length; i++) r[i] = mapfn === undefined ? vals[i] : (mapfn as Function).call(thisArg, vals[i], i);
@@ -350,15 +358,19 @@ export class TypedArray {
     return taKeys(this);
   }
   values(): IterableIterator<any> {
+    if (!__tsn2_is_view(this) || __tsn2_ta_ek(this) === 11) throw new TypeError("Method %TypedArray%.prototype.values called on incompatible receiver");
+    if (__tsn2_ab_detached(__tsn2_ta_buffer(this))) throw new TypeError("Cannot perform %TypedArray%.prototype.values on a detached ArrayBuffer");
     return taValues(this);
-  }
-  [Symbol.iterator](): IterableIterator<any> {
-    return this.values();
   }
   get [Symbol.toStringTag](): string | undefined {
     return __tsn2_is_view(this) ? EK_NAMES[__tsn2_ta_ek(this)] : undefined;   // not a typed array: undefined, no throw (bson calls it on every value)
   }
 }
+
+// @@iterator is an alias for the original values function. A later assignment
+// to .values (or a getter on an instance) does not change iteration.
+const taValuesMethod = TypedArray.prototype.values;
+Object.defineProperty(TypedArray.prototype, Symbol.iterator, { value: taValuesMethod, writable: true, configurable: true });
 
 // the runtime reads `length` itself where this getter is what it would call
 __tsn2_ta_len_init(Object.getOwnPropertyDescriptor(TypedArray.prototype, "length")!.get);
@@ -479,6 +491,9 @@ export class BigUint64Array extends TypedArray {
     return __tsn2_ta_new(new.target, 10, taSource(a), b, c);
   }
 }
+
+// Module-private identities, independent of global rebinding and prototype writes.
+const NUMERIC_CTORS: unknown[] = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
 
 // BYTES_PER_ELEMENT: a read-only, non-enumerable property of each constructor and of its prototype
 for (const C of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array]) {
@@ -735,7 +750,8 @@ function* taKeys(t: { length: number }): IterableIterator<number> {
   for (let i = 0; i < t.length; i++) yield i;
 }
 function* taValues(t: { length: number; [i: number]: any }): IterableIterator<any> {
-  for (let i = 0; i < t.length; i++) yield t[i];
+  // %ArrayIteratorPrototype%.next reads the internal length of a typed array.
+  for (let i = 0; i < __tsn2_ta_len(t); i++) yield t[i];
 }
 // the globals this module implements (nodelib::GLOBALS) on the global object
 for (const [k, v] of [["ArrayBuffer", ArrayBuffer], ["SharedArrayBuffer", SharedArrayBuffer], ["Int8Array", Int8Array], ["Uint8Array", Uint8Array], ["Uint8ClampedArray", Uint8ClampedArray], ["Int16Array", Int16Array], ["Uint16Array", Uint16Array], ["Int32Array", Int32Array], ["Uint32Array", Uint32Array], ["Float32Array", Float32Array], ["Float64Array", Float64Array], ["BigInt64Array", BigInt64Array], ["BigUint64Array", BigUint64Array], ["DataView", DataView], ["TextEncoder", TextEncoder], ["TextDecoder", TextDecoder]] as [string, unknown][]) defineGlobal(k, v);

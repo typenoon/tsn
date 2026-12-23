@@ -58,6 +58,11 @@ TSN2_FN size_t tsn2_gc_envsize(const char *n, size_t def) {
   return v > 0 ? (size_t)v : def;
 }
 TSN2_VAR bool tsn2_turn_on, tsn2_turn_pend, tsn2_turn_miss;   // minor collections at turn boundaries (tsn2_gc_turn, below)
+#ifdef TSN2_EMBED
+// Completed host calls that allocated since the previous collection.
+TSN2_VAR uint64_t tsn2_embed_last_total;
+TSN2_VAR uint32_t tsn2_embed_entries;
+#endif
 TSN2_VAR size_t tsn2_nursery_max;   // the nursery size TSN2_GC_NURSERY fixes, or 0
 TSN2_VAR size_t tsn2_gc_next_span, tsn2_gc_idle_span;   // heap span (hi - lo) triggers for major / idle-major collection
 TSN2_VAR size_t tsn2_gc_next_pin_pages, tsn2_gc_idle_pin_pages;   // dynamic pinned-nursery-page thresholds for major / idle-major GC
@@ -988,6 +993,12 @@ TSN2_FN void tsn2_gc_weak_done(void) {
 #ifndef __APPLE__
 extern char __data_start[] __attribute__((weak)), _end[] __attribute__((weak));
 #endif
+#if defined(TSN2_EMBED) && defined(__ELF__)
+// Linker-defined header of the containing image. A host linker may split
+// writable data across load segments or omit the usual CRT boundary symbols.
+#include <elf.h>
+extern const unsigned char __ehdr_start[] __attribute__((visibility("hidden")));
+#endif
 // (the words are filtered first with the heap bounds in registers — raw, or tagged BigInt / string / object / symbol, into
 // [lo, hi) — and only those go through tsn2_gc_conservative: most words of the statics and of the stack are numbers, null
 // pointers and pointers to malloc'd or static data. The scan was 20 us a collection for 0.1 MB of statics, 70 % of a
@@ -1069,6 +1080,17 @@ TSN2_FN void tsn2_scan_statics(void) {
   unsigned long dsz = 0;
   const char *dd = (const char *)getsegmentdata(&_mh_execute_header, "__DATA_DIRTY", &dsz);
   if (dd && dsz) tsn2_scan_statics_span(dd, dd + dsz);
+#elif defined(TSN2_EMBED) && defined(__ELF__)
+  const Elf64_Ehdr *eh = (const Elf64_Ehdr *)__ehdr_start;
+  const Elf64_Phdr *ph = (const Elf64_Phdr *)(__ehdr_start + eh->e_phoff);
+  uintptr_t bias = 0;
+  for (unsigned i = 0; i < eh->e_phnum; i++)
+    if (ph[i].p_type == PT_LOAD && !ph[i].p_offset) { bias = (uintptr_t)eh - ph[i].p_vaddr; break; }
+  for (unsigned i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & (PF_R | PF_W)) != (PF_R | PF_W)) continue;
+    const char *lo = (const char *)(bias + ph[i].p_vaddr);
+    tsn2_scan_statics_span(lo, lo + ph[i].p_memsz);
+  }
 #else
   if (!__data_start || !_end) return;
   tsn2_scan_statics_span(__data_start, _end);
@@ -1927,6 +1949,20 @@ TSN2_FN __attribute__((noinline)) void tsn2_gc_collect(bool major) {
   }
   tsn2_gc_thp(true);   // keep nursery on THP (and old space NOHUGEPAGE when nursery is enabled)
   tsn2_hcs_seen = tsn2_nhcs;
+#ifdef TSN2_EMBED
+  // Small repeated calls should not eventually pay for a full-sized nursery.
+  // Estimate allocation pressure per allocating host call. Grow as usual above
+  // 8 KiB, hold between 4 and 8 KiB, and halve at or below 4 KiB. Keeping
+  // distinct thresholds avoids oscillation. An explicit size always wins.
+  uint32_t entries = tsn2_embed_entries;
+  tsn2_embed_entries = 0;
+  if (!tsn2_nursery_max && entries >= tsn2_gc.young_budget / 8192) {
+    if (entries >= tsn2_gc.young_budget / 4096 && tsn2_gc.young_budget > (1u << 20)) {
+      size_t next = tsn2_gc.young_budget / 2;
+      tsn2_gc.young_budget = next < (1u << 20) ? 1u << 20 : next;
+    }
+  } else
+#endif
   if (!major) {
     size_t cap = tsn2_nursery_cap();
     if (tsn2_gc.young_budget < cap) {

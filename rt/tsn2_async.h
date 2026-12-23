@@ -818,8 +818,19 @@ TSN2_FN void tsn2_run_job(TsnJob2 *j) {
 TSN2_FN void tsn2_uncaught(void);
 // a job that let an exception escape (queueMicrotask / nextTick / timer callbacks): Node's uncaught exception
 static inline void tsn2_job_done(void) { if (tsn2_pend) tsn2_uncaught(); }
+#ifdef TSN2_EMBED
+// An embedded turn yields before removing the next job. A self-enqueuing
+// microtask or nextTick can therefore return control to the host.
+TSN2_VAR unsigned tsn2_embed_budget;
+TSN2_VAR bool tsn2_embed_resume_mq;
+static inline bool tsn2_embed_yield(void) { return tsn2_pend || !tsn2_embed_budget; }
+#endif
 TSN2_FN void tsn2_run_microtasks(void) {
   while (tsn2_mq_head != tsn2_mq_tail) {
+#ifdef TSN2_EMBED
+    if (tsn2_embed_yield()) { tsn2_embed_resume_mq = true; return; }
+    tsn2_embed_budget--;
+#endif
     TsnJob2 j = tsn2_mq[tsn2_mq_head++ & (tsn2_mq_cap - 1)];
     tsn2_actx = j.actx;
     tsn2_run_job(&j);
@@ -863,6 +874,10 @@ TSN2_FN bool tsn2_process_rejections(void) {
     TsnV p = tsn2_unhandled[0];
     memmove(tsn2_unhandled, tsn2_unhandled + 1, sizeof(TsnV) * (tsn2_nunh - 1)); tsn2_nunh--;
     if (tsn2_prom(p)->handled) continue;
+#ifdef TSN2_EMBED
+    tsn2_rethrow(tsn2_prom(p)->value);
+    return false;
+#endif
     // process 'unhandledRejection' / 'uncaughtException' listeners (tsn2_uncaught_hook, origin 1)
     if (tsn2_uncaught_hook && tsn2_uncaught_hook(tsn2_prom(p)->value, p, 1)) { if (tsn2_pend) tsn2_uncaught_exit(7); continue; }
     tsn2_unhandled_report(tsn2_prom(p)->value);
@@ -878,6 +893,10 @@ TSN2_FN bool tsn2_process_rejections(void) {
 TSN2_FN TSN2_AS_O2 void tsn2_ticks_and_rejections(void) {
   do {
     while (tsn2_tq_head != tsn2_tq_tail) {
+#ifdef TSN2_EMBED
+      if (tsn2_embed_yield()) return;
+      tsn2_embed_budget--;
+#endif
       TsnTickEnt2 cur = tsn2_tq[tsn2_tq_head++ & (tsn2_tq_cap - 1)];
       tsn2_actx = cur.actx;
       if (cur.argc <= 3) {
@@ -890,7 +909,13 @@ TSN2_FN TSN2_AS_O2 void tsn2_ticks_and_rejections(void) {
       tsn2_actx = TSN2_UNDEF;
       tsn2_job_done();
     }
+#ifdef TSN2_EMBED
+    if (tsn2_embed_yield()) return;
+#endif
     tsn2_run_microtasks();
+#ifdef TSN2_EMBED
+    if (tsn2_embed_yield()) return;
+#endif
   } while (tsn2_tq_head != tsn2_tq_tail || tsn2_process_rejections());
   tsn2_gc_turn();   // (a macrotask and its microtasks are done: a nursery that filled up meanwhile is collected now)
 }
@@ -1142,6 +1167,10 @@ TSN2_FN TSN2_AS_O2 bool tsn2_run_timers(void) {
         l->expiry = t->due < now + 1 ? now + 1 : t->due; l->id = tsn2_tlist_id++;
         break;
       }
+#ifdef TSN2_EMBED
+      if (tsn2_embed_yield()) goto timers_done;
+      tsn2_embed_budget--;
+#endif
       tsn2_timer_unlink(t);
       t->active = false;
       double start = t->repeat ? tsn2_now_fresh() : 0;
@@ -1155,6 +1184,9 @@ TSN2_FN TSN2_AS_O2 bool tsn2_run_timers(void) {
       tsn2_ticks_and_rejections();
     }
   }
+#ifdef TSN2_EMBED
+timers_done:
+#endif
   tsn2_tlist_depth--;
   return ran;
 }

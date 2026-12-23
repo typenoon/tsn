@@ -679,6 +679,16 @@ TSN2_FN TsnV __tsn2_ab_detached(TsnV v) { return tsn2_is_abuf(v) ? tsn2_bool(tsn
 TSN2_FN TsnV __tsn2_is_ab(TsnV v) { return tsn2_bool(tsn2_is_abuf(v)); }
 TSN2_FN TsnV __tsn2_is_view(TsnV v) { return tsn2_bool(tsn2_is_bytes(v)); }
 
+// Skip the values iterator only if both @@iterator and the generator's next
+// are ordinary. Read the current data slot. Never invoke an accessor here.
+TSN2_FN TsnV __tsn2_ta_plain_from(TsnV v, TsnV values) {
+  if (!tsn2_is_bytes(v) || tsn2_ta(v)->ek > TSN2_EK_F64 || !tsn2_gen_iter_plain()) return TSN2_FALSE;
+  TsnAB2 *ab = tsn2_abuf(tsn2_ta(v)->ab);
+  if (ab->detached || ab->shared) return TSN2_FALSE;
+  TsnGetE2 *e = tsn2_getc_find(v, tsn2_k_symiter);
+  return tsn2_bool(e && e->what == TSN2_GC_PROTO && *e->p == values);
+}
+
 // ---- typed array natives ----
 TSN2_FN TsnV tsn2_ta_badlen(TsnV v) {
   char m[96]; double d = tsn2_tonum(v);

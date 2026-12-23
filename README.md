@@ -164,6 +164,10 @@ tsn build --release --strip hello.ts -o hello  # C -O2 + stripped smallest PIE b
 
 By default `tsn run` and `tsn build` use the zero-LLVM [Forge](https://github.com/0xtlt/forge) backend on Linux x86_64 / arm64 and macOS arm64, compiling most functions straight to machine code in-process while hot loops compile in parallel cached C units. `--release` (or `--backend c`) generates C for every function and optimizes with `gcc`/`clang -O2` for maximum peak throughput and smallest binaries.
 
+To call a TypeScript module from C, C++ or Rust, use `tsn build --staticlib entry.ts -o libapp.a`.
+This experimental mode generates `libapp.h` and lets the host run the event loop.
+See [embedding](docs/embedding.md) and the [Rust frame example](examples/embed).
+
 Inspect diagnostics, performance specialization, or generated C:
 
 ```bash

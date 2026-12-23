@@ -4090,10 +4090,15 @@ fn precheck(f: &LFunc, _strs: &Strings) -> R<()> {
     // there the C is optimized apart, oxipng 17.8 -> 5.2 s); =all: every one stays C; =forge: none.
     let fl = std::env::var("TSN_FORGE_FASTLOOP").unwrap_or_else(|_| if hot_on() { "c".into() } else { String::new() });
     let once_cold = f.once && super::super::heat::hinted(f.id) != Some(super::super::heat::Heat::Hot);
-    if (fl == "c" && !once_cold) || fl == "all" {
+    // A caller can run just once and still contain a long inner loop (also
+    // after inlining). Prefer the C copy when it proves a running remainder
+    // can use one subtraction. Avoid planning other cold functions here.
+    let may_reduce = || f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, LOp::F64Bin(BinOp::Mod, ..)));
+    if fl == "all" || (fl == "c" && (!once_cold || may_reduce())) {
         let fr = emit_gc::frame(f);
         let sw = super::switch::Switches::new(f);
-        if !super::fast::plan(f, &fr, _strs, &sw).text.is_empty() {
+        let plan = super::fast::plan(f, &fr, _strs, &sw);
+        if !plan.text.is_empty() && (fl == "all" || !once_cold || plan.reduces_remainder) {
             return no("fast loop");
         }
     }

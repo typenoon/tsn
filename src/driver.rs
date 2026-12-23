@@ -58,8 +58,12 @@ pub fn hash_bytes(b: &[u8]) -> String {
     Fnv::new().bytes(b).hex()
 }
 
+#[path = "embed_archive.rs"]
+mod embed_archive;
+
 #[derive(Clone)]
 struct Opts {
+    staticlib: bool,
     cache: bool,
     watch: bool,
     out: Option<String>,
@@ -80,14 +84,14 @@ struct Opts {
     prog_args: Vec<String>,
 }
 
-const USAGE: &str = "usage: tsn run [--watch] [--no-cache] [--release] [--cc-flag F]... [--backend c|forge] [--format json] [--max-errors N] [-v] <entry.ts | tsconfig.json | dir> [--] [args...]\n       tsn build [--no-cache] [--release] [--strip] [--cc-flag F]... [--backend c|forge] [-v] <entry.ts | tsconfig.json | dir> -o <executable>\n  (default backend: forge, fast to build, where available; --release: the C backend, optimized by the C compiler)";
+const USAGE: &str = "usage: tsn run [--watch] [--no-cache] [--release] [--cc-flag F]... [--backend c|forge] [--format json] [--max-errors N] [-v] <entry.ts | tsconfig.json | dir> [--] [args...]\n       tsn build [--no-cache] [--release] [--strip] [--cc-flag F]... [--backend c|forge] [-v] <entry.ts | tsconfig.json | dir> -o <executable>\n       tsn build --staticlib <entry.ts> -o <library.a>  (C backend, also writes library.h)\n  (default backend: forge, fast to build, where available; --release: the C backend, optimized by the C compiler)";
 
 /// Forge's object code is wired up for Linux x86_64 / arm64 and macOS arm64 (src/emit_forge.rs `triple`;
 /// tools/forge/forge-cc.sh); elsewhere the C backend builds the program
 const FORGE_PLATFORM: bool = cfg!(feature = "forge") && cfg!(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "macos", target_arch = "aarch64")));
 
 fn parse(args: &[String], is_run: bool) -> Result<Opts, String> {
-    let mut o = Opts { cache: true, watch: false, out: None, cc_flags: vec![], verbose: false, diag_args: vec![], forge: false, forge_explicit: false, strip: false, project: String::new(), prog_args: vec![] };
+    let mut o = Opts { staticlib: false, cache: true, watch: false, out: None, cc_flags: vec![], verbose: false, diag_args: vec![], forge: false, forge_explicit: false, strip: false, project: String::new(), prog_args: vec![] };
     let (mut backend, mut release) = (None, false);
     let mut i = 0;
     while i < args.len() {
@@ -103,6 +107,7 @@ fn parse(args: &[String], is_run: bool) -> Result<Opts, String> {
         match a {
             "--watch" | "-w" if is_run => o.watch = true,
             "--no-cache" => o.cache = false,
+            "--staticlib" if !is_run => o.staticlib = true,
             "-v" | "--verbose" => o.verbose = true,
             "--release" => release = true,
             // (`tsn build -o` writes the executable; `tsn run` has no file of the user's to strip: the cached binary stays as it is)
@@ -140,6 +145,22 @@ fn parse(args: &[String], is_run: bool) -> Result<Opts, String> {
     }
     if o.project.is_empty() {
         return Err("missing entry file or tsconfig".into());
+    }
+    if !is_run && o.out.is_none() {
+        return Err("missing -o output".into());
+    }
+    if o.staticlib {
+        if backend == Some(true) || o.strip {
+            return Err("--staticlib requires the C backend and cannot use --strip".into());
+        }
+        if !(o.project.ends_with(".ts") || o.project.ends_with(".mts")) || o.project.ends_with(".d.ts") {
+            return Err("--staticlib requires a .ts or .mts entry file".into());
+        }
+        if !o.out.as_ref().is_some_and(|s| s.ends_with(".a")) {
+            return Err("--staticlib requires -o <library.a>".into());
+        }
+        o.cache = false;
+        backend = Some(false);
     }
     if release && backend == Some(true) {
         return Err("--release builds with the C backend (leave out --backend forge)".into());
@@ -632,6 +653,11 @@ fn build(o: &Opts, c: &Ctx) -> Result<Built, BuildErr> {
         let _ = std::io::stderr().flush();
     }
     let mut cmd = Command::new(&exe);
+    let header = tmp.join("out.h");
+    cmd.env_remove(crate::embed::HEADER);
+    if o.staticlib {
+        cmd.env(crate::embed::HEADER, "1").env_remove("TSN_BACKEND").env_remove("TSN_V2_SPLIT");
+    }
     let forge_obj = tmp.join("out.o");
     let forge = o.forge;
     // Default and explicit Forge builds share a key. Retry through the C
@@ -693,6 +719,14 @@ fn build(o: &Opts, c: &Ctx) -> Result<Built, BuildErr> {
         return cleanup(st.code().unwrap_or(2).clamp(1, 2), deps, outcome, diags, ice_loc);
     }
     let libs = crate::telemetry::link_sets_from_file(&out_c);
+    if o.staticlib {
+        if let Err(e) = embed_archive::build(o, c, &out_c, &header, &libs, &deps) {
+            eprintln!("tsn: {e}");
+            return cleanup(2, deps, "other_err".into(), vec![], None);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Ok(Built { exe: PathBuf::from(o.out.as_ref().unwrap()), deps, cache_hit: false, libs });
+    }
     // the program needs one of the optional static libraries the release ships (icu/, net/): a partial installation says so with the
     // library's path, instead of a link failure that reads like a compiler bug (tools/v2-libs.sh prints the same advice)
     if let Some((p, what, dir)) = missing_runtime_lib(&c.home, &libs) {
@@ -855,7 +889,8 @@ pub fn main(args: &[String]) -> i32 {
     if !is_run {
         let out = o.out.clone().unwrap();
         return match obtain(&o, &c) {
-            Ok(b) => match std::fs::copy(&b.exe, &out) {
+            // The archive builder has already published the pair, including its header.
+            Ok(b) => match if o.staticlib { Ok(0) } else { std::fs::copy(&b.exe, &out) } {
                 Ok(_) => {
                     if o.strip {
                         strip_exe(&out);
@@ -1034,6 +1069,23 @@ pub fn write_depfile(names: impl Iterator<Item = String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staticlib_routes_to_c_and_requires_an_archive() {
+        let words = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let good = words(&["--staticlib", "lib.ts", "-o", "lib.a"]);
+        let o = parse(&good, false).unwrap();
+        assert!(o.staticlib && !o.forge && !o.cache);
+        assert!(parse(&good, true).is_err());
+        for args in [
+            &["--staticlib", "lib.ts"][..],
+            &["--staticlib", "lib.ts", "-o", "lib.ts"],
+            &["--staticlib", "--backend", "forge", "lib.ts", "-o", "lib.a"],
+            &["--staticlib", "--strip", "lib.ts", "-o", "lib.a"],
+        ] {
+            assert!(parse(&words(args), false).is_err());
+        }
+    }
 
     fn quoted(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| format!("\"{n}\"")).collect()

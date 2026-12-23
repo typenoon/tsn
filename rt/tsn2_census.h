@@ -406,12 +406,14 @@ TSN2_FNS void tsn2_census_sections(FILE *f) {
 // experiment (2026-12-08): TSN2_TEXT_MADV=1 → madvise(MADV_RANDOM) on the program text before main, which
 // turns off the kernel's fault-around (read-around) for that range: only the pages executed are mapped
 extern char etext[];
+#ifndef TSN2_EMBED
 __attribute__((constructor)) TSN2_FN void tsn2_text_madvise(void) {
   const char *e = getenv("TSN2_TEXT_MADV");
   if (!e || *e != '1') return;
   uintptr_t a = (uintptr_t)__executable_start & ~(uintptr_t)4095, b = ((uintptr_t)etext + 4095) & ~(uintptr_t)4095;
   madvise((void *)a, b - a, MADV_RANDOM);
 }
+#endif
 
 void tsn2_census_report(void) {
   const char *e = getenv("TSN2_HEAP_CENSUS");

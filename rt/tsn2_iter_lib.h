@@ -19,8 +19,7 @@ TSN2_FN void tsn2_iter_result_fail(TsnV r) {
 
 // GetIterator(v, sync) for an object without a built-in kind; raises and returns undefined on failure. The record is
 // `at` (in the C frame of the function that uses it: OOp::IterHere) or, NULL, a new heap one
-TSN2_FN TsnV tsn2_iter_generic_in(TsnIter2 *at, TsnV v) {
-  TsnV m = tsn2_getk(v, tsn2_k_symiter); if (tsn2_pend) return TSN2_UNDEF;
+static inline TsnV tsn2_iter_with_method(TsnIter2 *at, TsnV v, TsnV m) {
   if (!tsn2_iscallable(m)) {
     tsn2_raise(1 /* TSN2_E_TYPE */, tsn2_isfn(v) ? "function is not iterable (cannot read property Symbol(Symbol.iterator))"
                                          : "object is not iterable (cannot read property Symbol(Symbol.iterator))");
@@ -34,6 +33,10 @@ TSN2_FN TsnV tsn2_iter_generic_in(TsnIter2 *at, TsnV v) {
   TsnV *sl = &TSN2_IT(rec)->keys; *sl = next; if (!at && tsn2_isheapv(next)) tsn2_wb(sl);
   return rec;
 }
+TSN2_FN TsnV tsn2_iter_generic_in(TsnIter2 *at, TsnV v) {
+  TsnV m = tsn2_getk(v, tsn2_k_symiter); if (tsn2_pend) return TSN2_UNDEF;
+  return tsn2_iter_with_method(at, v, m);
+}
 TSN2_FN TsnV tsn2_iter_generic(TsnV v) { return tsn2_iter_generic_in(NULL, v); }
 
 // Get(v, @@iterator) is not undefined / null (Array.from: an iterable rather than an array-like)
@@ -42,7 +45,11 @@ TSN2_FN bool tsn2_iter_usable(TsnV v) { TsnV m = tsn2_getk(v, tsn2_k_symiter); r
 // Array.from(iterable, mapFn, thisArg) over a user iterable: each value is mapped as it is produced; a throwing mapFn
 // closes the iterator (its errors dropped) and propagates
 TSN2_FN TsnV tsn2_array_from_iter(TsnV items, TsnV fn, TsnV ta) {
-  TsnV it = tsn2_iter_generic(items); if (tsn2_pend) return TSN2_UNDEF;
+  // GetMethod can run a getter. Keep its result for GetIteratorFromMethod and
+  // report a missing method to the caller for the array-like path.
+  TsnV m = tsn2_getk(items, tsn2_k_symiter); if (tsn2_pend) return TSN2_UNDEF;
+  if (tsn2_nullish(m)) return TSN2_HOLE;
+  TsnV it = tsn2_iter_with_method(NULL, items, m); if (tsn2_pend) return TSN2_UNDEF;
   TsnV a = tsn2_new_arr(0, NULL);
   for (uint32_t i = 0; tsn2_iter_step_c(it); i++) {
     TsnV v = TSN2_IT(it)->cur;

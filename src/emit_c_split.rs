@@ -289,7 +289,7 @@ pub fn link_split(units: &[Unit], module_vars: &[DeclId], inits: &[DeclId], esm:
     for name in &ti_units {
         let _ = writeln!(o, "  ti_{name}();");
     }
-    super::run_inits(&mut o, inits);
+    super::run_inits(&mut o, inits, false);
     files.push(File { name: "main.c".into(), text: o });
     files
 }
