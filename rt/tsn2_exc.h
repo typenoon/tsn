@@ -275,6 +275,10 @@ TSN2_FN void tsn2_uncaught_exit(int code);
 // an exception nobody caught: process 'uncaughtException' listeners (tsn2_uncaught_hook) handle it and the program goes
 // on; one of them throwing ends the program with 7, as in Node; without listeners, Node's report and exit 1
 TSN2_FN void tsn2_uncaught(void) {
+#ifdef TSN2_EMBED
+  // The host owns the outermost catch. Keep the exception pending until it gets there.
+  return;
+#endif
   if (tsn2_uncaught_hook) {
     TsnV v = tsn2_exc_val; tsn2_pend = false;
     if (tsn2_uncaught_hook(v, TSN2_UNDEF, 0)) { if (!tsn2_pend) return; tsn2_uncaught_exit(7); }

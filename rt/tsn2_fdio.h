@@ -38,6 +38,9 @@ TSN2_FN void tsn2_fdio_on_io(void *ud, int fd, int events) {
 }
 // watch fd for events; the handle (>= 0) or -errno
 TSN2_FN TsnV __tsn2_io_watch(TsnV fdv, TsnV evv, TsnV fn) {
+#ifdef TSN2_EMBED
+  return tsn2_num(-(double)ENOTSUP);
+#endif
   int s = tsn2_fdcb_new(fn, false);
   int h = tsn2_io_watch(tsn2_node_int(fdv), tsn2_node_int(evv), tsn2_fdio_on_io, (void *)(intptr_t)s, fn);
   if (h < 0) { int e = errno; tsn2_fdcb[s].live = false; return tsn2_num(-(double)e); }
@@ -66,6 +69,9 @@ TSN2_FN void tsn2_fdio_on_child(void *ud, pid_t pid, int wstatus) {
   tsn2_call(fn, TSN2_UNDEF, 2, a);
 }
 TSN2_FN TsnV __tsn2_child_watch(TsnV pidv, TsnV fn) {
+#ifdef TSN2_EMBED
+  return tsn2_num(-(double)ENOTSUP);
+#endif
   int s = tsn2_fdcb_new(fn, true);
   int h = tsn2_child_watch((pid_t)tsn2_node_int(pidv), tsn2_fdio_on_child, (void *)(intptr_t)s, fn);
   if (h < 0) { int e = errno; tsn2_fdcb[s].live = false; return tsn2_num(-(double)e); }
@@ -78,6 +84,9 @@ TSN2_FN TsnV __tsn2_child_ref(TsnV hv, TsnV ref) { int h = tsn2_node_int(hv); if
 // modes per fd: -1 IPC (socket pair), 0 pipe (a socket pair from 3 on: both ways), 1 ignore, 2 inherit, 3 + n the parent's descriptor n. The parent's
 // ends are non-blocking (read and written by the loop).
 TSN2_FN TsnV __tsn2_spawn(TsnV filev, TsnV args, TsnV env, TsnV cwdv, TsnV modev, TsnV detachedv) {
+#ifdef TSN2_EMBED
+  TsnV err = tsn2_num(-(double)ENOTSUP); return tsn2_new_arr(1, &err);
+#endif
   int modes[3], fds[3];
   for (int i = 0; i < 3; i++) modes[i] = tsn2_isarr(modev) && (uint32_t)i < ((TsnArr2 *)tsn2_o(modev))->len ? (int)tsn2_tonum(tsn2_arr_get(((TsnArr2 *)tsn2_o(modev)), i)) : 0;
   char *file = tsn2_node_cstr(filev), **argv = tsn2_proc_strv(args), **envp = tsn2_proc_strv(env);
@@ -202,7 +211,7 @@ TSN2_FN void tsn2_die_flush(int sig) {
   raise(sig);
 }
 TSN2_FN bool tsn2_is_die_sig(int sig) { for (int i = 0; i < 4; i++) if (tsn2_die_sigs[i] == sig) return true; return false; }
-#if TSN2_RT_UNIT   // a registration: once per program (the runtime unit), tsn2_linkage.h
+#if TSN2_RT_UNIT && !defined(TSN2_EMBED)   // embedded libraries never install process-wide signal handlers
 __attribute__((constructor)) TSN2_FN void tsn2_die_init(void) {
   for (int i = 0; i < 4; i++) {
     struct sigaction old; if (sigaction(tsn2_die_sigs[i], NULL, &old) == 0 && old.sa_handler == SIG_IGN) continue;   // nohup keeps SIG_IGN
@@ -213,6 +222,9 @@ __attribute__((constructor)) TSN2_FN void tsn2_die_init(void) {
 #endif
 // on: install the handler for signo (fn receives every delivery); off: back to the default action (for the dying signals: the flushing handler above)
 TSN2_FN TsnV __tsn2_signal_set(TsnV signov, TsnV on, TsnV fn) {
+#ifdef TSN2_EMBED
+  return tsn2_num(-(double)ENOTSUP);
+#endif
   int sig = tsn2_node_int(signov);
   if (tsn2_sig_pipe[0] < 0) {
     if (pipe(tsn2_sig_pipe) < 0) return tsn2_num(-(double)errno);

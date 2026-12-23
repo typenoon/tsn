@@ -172,7 +172,7 @@ struct PreparedHir {
     pool: rayon::ThreadPool,
 }
 
-fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: bool) -> Result<PreparedHir, String> {
+fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: bool, api: Option<&crate::embed_sig::Api>) -> Result<PreparedHir, String> {
     let files = program.source_files();
     collect::install_panic_capture();
     let mut lib = nodelib::Lib::new(files);
@@ -189,6 +189,12 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
     let extra: Vec<P<SourceFile>> = files.iter().copied().filter(|f| !f.is_declaration_file() && !nodelib::is_lib_file(*f)).collect();
     lib.replaced = std::sync::Arc::new(hir::gwrite::replaced(&extra));
     let mut roots = nodelib::global_roots(c, &lib, &program, &extra)?;
+    if api.is_some_and(|api| api.needs_views()) {
+        let &bytes = lib.files.get("internal/bytes").ok_or("tsn: typed array library unavailable")?;
+        if !roots.contains(&bytes) {
+            roots.push(bytes);
+        }
+    }
     let js: Vec<P<SourceFile>> = files.iter().copied().filter(|f| npm.is_cjs(*f)).collect();
     let mut req = npm::required_builtins(&js);
     req.extend(npm::created_require_builtins(&extra));
@@ -535,6 +541,22 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
         eprintln!("error TSN2V2: {r}");
     }
     // module order: a CommonJS node runs its load + export snapshot (hir_cjs.rs)
+    if let Some(api) = api {
+        if order.iter().any(|f| hir::has_top_level_await(f.as_node())) {
+            return Err("--staticlib requires synchronous module initialization (top-level await)".into());
+        }
+        if api.needs_views() {
+            // Cache built-in shapes immediately after the trusted provider
+            // installs them, before user code can replace a constructor.
+            let bytes = g.node.files["internal/bytes"].file_name();
+            let m = mods.iter_mut().find(|m| m.path == bytes).ok_or("missing typed array provider")?;
+            m.init.push(hir::HStmt::Expr(hir::HExpr {
+                k: hir::EK::Call(hir::Callee::Native("__tsn2_embed_views".into(), 0), vec![]),
+                ty: hir::HTy::Other,
+            }));
+        }
+        api.capture(entry, &mut mods)?;
+    }
     let mut inits: Vec<hir::DeclId> = order.iter().map(|f| if npm.is_cjs(*f) { hir::cjs::esm_id(f.file_name()) } else { hir::init_id(f.file_name()) }).collect();
     // (the runtime's own modules: no closed-world check while they run, emit_c.rs `run_inits`)
     let mut lib_inits = order.iter().filter(|f| nodelib::is_lib_file(**f) || hir::lib_rel(f.file_name()).is_some()).map(|f| hir::init_id(f.file_name())).collect();
@@ -544,6 +566,11 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
     hir::shared::share(&mut mods)?;
     hir::gwrite::watch(&mut mods, &g.node);
     let mut opts = predict::Opts::parse(&std::env::var("TSN_V2_OPT").unwrap_or_default())?;
+    // The host installs additional globals before any user module runs.
+    // In particular, global_absent must never fold their calls to traps.
+    if api.is_some_and(|api| !api.imports.is_empty()) {
+        opts.closed = false;
+    }
     opts.check |= std::env::var("TSN_V2_CHECK_PROOFS").is_ok_and(|v| v == "1");
     let hint_files = if opts.hints { hints::load(&order.iter().map(|f| f.file_name().to_string()).collect::<Vec<_>>())? } else { hints::Hints::default() };
     // the parallel stages recurse on expression depth like the lowering does on the main thread (whose stack is
@@ -562,14 +589,16 @@ pub fn audit(c: &mut Checker, entry: P<SourceFile>, program: &Program, project_r
     }
     hir::AUDIT_LOCS.store(true, std::sync::atomic::Ordering::Relaxed);
     let _reset = ResetLocs;
-    let PreparedHir { mods, inits, opts, hint_files, pool, .. } = prepare_hir(c, entry, program, false)?;
+    let PreparedHir { mods, inits, opts, hint_files, pool, .. } = prepare_hir(c, entry, program, false, None)?;
     let lir = pool.install(|| units::audit_lir(&mods, &inits, opts, &hint_files))?;
     Ok(audit::analyze(&mods, &lir, project_root, audit_opts))
 }
 
 /// Compile the program whose entry module is `entry` to C text.
 pub fn build(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: bool) -> Result<String, String> {
-    let PreparedHir { order, all, npm, exposed, siblings, mods, inits, refused, opts, hint_files, pool } = prepare_hir(c, entry, program, check)?;
+    let header = crate::embed::header_path(check);
+    let api = header.as_ref().map(|_| crate::embed_sig::parse(entry)).transpose()?;
+    let PreparedHir { order, all, npm, exposed, siblings, mods, inits, refused, opts, hint_files, pool } = prepare_hir(c, entry, program, check, api.as_ref())?;
     // static modules (modeval.rs); TSN_V2_STATIC=0 turns them off. TSN_V2_MODULE_INIT=strict (design §10.4): Node's order
     // exactly; by default a module of an import cycle may be static too (deviation D1, docs/deviations.md)
     let id_of = |f: &P<SourceFile>| if npm.is_cjs(*f) { hir::cjs::esm_id(f.file_name()) } else { hir::init_id(f.file_name()) };
@@ -604,7 +633,7 @@ pub fn build(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: bo
     *emit_c::METHOD_NAMES.lock().unwrap() = Some(scan.names);
     let c = match std::env::var_os("TSN_V2_SPLIT").filter(|d| !d.is_empty()) {
         Some(dir) => write_split(std::path::Path::new(&dir), &units, &module_vars, &inits, esm, &owner, &mods, opts, &img, &calls, &all)?,
-        None => wasm::append(lir_opt::prelude(opts, emit_c::link(&units, &module_vars, &inits, esm, &emit_c::fnsrc::Table::new(&mods), &img, &calls.inline_predicates)), &all)?,
+        None => wasm::append(lir_opt::prelude(opts, emit_c::link(&units, &module_vars, &inits, esm, &emit_c::fnsrc::Table::new(&mods), &img, &calls.inline_predicates, api.as_ref())), &all)?,
     };
     crate::prof::mark("v2: linked");
     #[cfg(feature = "forge")]
@@ -615,6 +644,10 @@ pub fn build(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: bo
             std::fs::write(&p, &c).map_err(|e| format!("cannot write {}: {e}", p.to_string_lossy()))?;
         }
         return Err(r.lines().next().unwrap_or("").to_string());
+    }
+    if let (Some(path), Some(api)) = (header, api) {
+        use std::io::Write;
+        std::fs::File::create_new(path).and_then(|mut f| f.write_all(api.header().as_bytes())).map_err(|e| format!("cannot write C header: {e}"))?;
     }
     Ok(c)
 }

@@ -988,6 +988,12 @@ TSN2_FN void tsn2_gc_weak_done(void) {
 #ifndef __APPLE__
 extern char __data_start[] __attribute__((weak)), _end[] __attribute__((weak));
 #endif
+#if defined(TSN2_EMBED) && defined(__ELF__)
+// Linker-defined header of the containing image. A host linker may split
+// writable data across load segments or omit the usual CRT boundary symbols.
+#include <elf.h>
+extern const unsigned char __ehdr_start[] __attribute__((visibility("hidden")));
+#endif
 // (the words are filtered first with the heap bounds in registers — raw, or tagged BigInt / string / object / symbol, into
 // [lo, hi) — and only those go through tsn2_gc_conservative: most words of the statics and of the stack are numbers, null
 // pointers and pointers to malloc'd or static data. The scan was 20 us a collection for 0.1 MB of statics, 70 % of a
@@ -1069,6 +1075,17 @@ TSN2_FN void tsn2_scan_statics(void) {
   unsigned long dsz = 0;
   const char *dd = (const char *)getsegmentdata(&_mh_execute_header, "__DATA_DIRTY", &dsz);
   if (dd && dsz) tsn2_scan_statics_span(dd, dd + dsz);
+#elif defined(TSN2_EMBED) && defined(__ELF__)
+  const Elf64_Ehdr *eh = (const Elf64_Ehdr *)__ehdr_start;
+  const Elf64_Phdr *ph = (const Elf64_Phdr *)(__ehdr_start + eh->e_phoff);
+  uintptr_t bias = 0;
+  for (unsigned i = 0; i < eh->e_phnum; i++)
+    if (ph[i].p_type == PT_LOAD && !ph[i].p_offset) { bias = (uintptr_t)eh - ph[i].p_vaddr; break; }
+  for (unsigned i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & (PF_R | PF_W)) != (PF_R | PF_W)) continue;
+    const char *lo = (const char *)(bias + ph[i].p_vaddr);
+    tsn2_scan_statics_span(lo, lo + ph[i].p_memsz);
+  }
 #else
   if (!__data_start || !_end) return;
   tsn2_scan_statics_span(__data_start, _end);

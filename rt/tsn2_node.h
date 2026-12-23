@@ -344,6 +344,9 @@ TSN2_FN TsnV __tsn2_uname(void) {
 }
 // process.reallyExit: flush what the program wrote, exit with ToInt32(code) & 0xff
 TSN2_FN TsnV __tsn2_exit(TsnV code) {
+#ifdef TSN2_EMBED
+  return tsn2_unsup("process.exit in an embedded module");
+#endif
   tsn2_flush(); fflush(stderr);
   exit(tsn2_node_int(code) & 0xff);
   return TSN2_UNDEF;
@@ -835,6 +838,9 @@ TSN2_FN TsnV __tsn2_format(TsnV arr) {
 #ifdef TSN2_WASM  // the program's link set has "wasm": it calls a __tsn2_wasm_ native (src/lir_opt.rs)
 #include "tsn2_wasm.h"
 #endif
+#endif
+#ifdef TSN2_EMBED
+#include "tsn2_embed.h"
 #endif
 #include "tsn2_js.h"  // natives of the JS built-ins written in TypeScript (lib/js, w-v2inl)
 #include "tsn2_rtheat.h"  // the shipped profile's cold / warm / hot verdict on the runtime's functions (one-file build; tools/v2-rtheat.sh)

@@ -47,7 +47,7 @@ TSN2_FN void tsn2_exit_reports_from(bool sig) {
 }
 TSN2_FN void tsn2_exit_reports(void) { tsn2_exit_reports_from(false); }
 #include "tsn2_census.h"
-#if TSN2_RT_UNIT   // a registration: once per program (the runtime unit), tsn2_linkage.h
+#if TSN2_RT_UNIT && !defined(TSN2_EMBED)   // a registration: once per program (the runtime unit), tsn2_linkage.h
 __attribute__((constructor)) TSN2_FN void tsn2_exit_reports_init(void) { atexit(tsn2_exit_reports); }
 #endif
 #endif

@@ -16,7 +16,7 @@
 
 // Node's PlatformInit: descriptors 0..2 closed at startup are opened on /dev/null, so the program's own files never get
 // them (and process.stdin of a closed descriptor reads /dev/null, as in Node)
-#if TSN2_RT_UNIT   // a registration: once per program (the runtime unit), tsn2_linkage.h
+#if TSN2_RT_UNIT && !defined(TSN2_EMBED)   // leave the host process descriptors alone
 __attribute__((constructor)) TSN2_FN void tsn2_stdio_init(void) {
   for (int fd = 0; fd < 3; fd++) {
     struct stat st;
@@ -71,6 +71,9 @@ TSN2_FN TsnTtySave2 *tsn2_tty_save(int fd) {
 }
 // uv_tty_set_mode: mode 0 normal, 1 raw (libuv's UV_TTY_MODE_RAW settings), applied after draining; 0 or -errno
 TSN2_FN TsnV __tsn2_tty_set_mode(TsnV fdv, TsnV modev) {
+#ifdef TSN2_EMBED
+  return tsn2_num(-(double)ENOTSUP);
+#endif
   int fd = tsn2_node_int(fdv), mode = tsn2_node_int(modev), r;
   TsnTtySave2 *s = tsn2_tty_save(fd);
   if (!s) return tsn2_num(-(double)ENOMEM);
@@ -96,6 +99,9 @@ TSN2_FN TsnV __tsn2_tty_set_mode(TsnV fdv, TsnV modev) {
 }
 // uv_stream_set_blocking: clear (on) or set O_NONBLOCK; 0 or -errno. The first change remembers the old flags (exit restores them).
 TSN2_FN TsnV __tsn2_set_blocking(TsnV fdv, TsnV on) {
+#ifdef TSN2_EMBED
+  return tsn2_num(-(double)ENOTSUP);
+#endif
   int fd = tsn2_node_int(fdv), fl = fcntl(fd, F_GETFL);
   if (fl < 0) return tsn2_num(-(double)errno);
   int nf = tsn2_truthy(on) ? fl & ~O_NONBLOCK : fl | O_NONBLOCK;

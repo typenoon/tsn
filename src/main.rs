@@ -17,6 +17,8 @@ pub mod compile;
 mod diag;
 mod decorators;
 mod driver;
+mod embed;
+mod embed_sig;
 pub mod emit_c;
 pub mod emit_gc;
 pub mod esccount;
@@ -111,6 +113,7 @@ fn main_inner() {
         println!("tsn {} — ahead-of-time TypeScript-to-native compiler\n", env!("CARGO_PKG_VERSION"));
         println!("usage: tsn run [options] <entry.ts | tsconfig.json | dir> [--] [args...]   compile (cached), link and run");
         println!("       tsn build <entry.ts | tsconfig.json | dir> -o <executable>              write an executable");
+        println!("       tsn build --staticlib <entry.ts> -o <library.a>                         write an archive and C header");
         println!("       tsn build <entry.ts | tsconfig.json | dir>                              write the C (TSN_OUT, default out.c)");
         println!("       tsn check <entry.ts | tsconfig.json | dir>                              type check and verify compilation");
         println!("       tsn audit [options] <entry.ts | tsconfig.json | dir>                    audit LIR for type-divergence & deopts");
@@ -122,7 +125,7 @@ fn main_inner() {
         std::process::exit(0);
     }
     // `tsn run <entry>` / `tsn build <entry> -o <exe>`: the one-command driver (driver.rs); runs `tsn build <tsconfig>` as a child
-    if args.len() >= 2 && (args[1] == "run" || (args[1] == "build" && args.iter().any(|a| a == "-o"))) {
+    if args.len() >= 2 && (args[1] == "run" || (args[1] == "build" && args.iter().any(|a| a == "-o" || a == "--staticlib"))) {
         std::process::exit(driver::main(&args));
     }
     // `tsn report`: explicit user/agent-initiated bug/unsupported/perf report
@@ -186,6 +189,7 @@ fn main_inner() {
             println!("Exit codes: 0 = ok, 1 = diagnostics, 2 = CLI/config/internal error.");
         } else {
             println!("usage: tsn build [--no-cache] [--release] [--strip] [--cc-flag F]... [--backend c|forge] [-v] <entry.ts | tsconfig.json | dir> -o <executable>");
+            println!("       tsn build --staticlib <entry.ts> -o <library.a>   (also writes library.h)");
             println!("       tsn build [--format json|human] <entry.ts | tsconfig.json | dir>   (emit C to $TSN_OUT or out.c)");
             println!("  --release   the C backend, optimized by the C compiler (slower to build, smaller and faster to run)");
             println!("  --strip     strip the executable after linking (needs `strip` on PATH; the smallest binaries)");
@@ -358,6 +362,10 @@ fn main_inner() {
     let mut config0 = with_package_js(config.with_file_names(roots.clone()));
     let mut program = load_with(if check_js { config } else { config0.with_file_names(roots.clone()) }, &fs);
     let fs = if let Some(selected) = decorators::inputs(program, &roots) {
+        if embed::header_path(check).is_some() {
+            eprintln!("tsn: --staticlib requires TypeScript signatures and cannot use the decorator transform");
+            std::process::exit(2);
+        }
         // A temporary entry config must not make the cache directory the
         // implicit source root. Preserve any explicit rootDir in the project.
         if program.options().root_dir.is_empty()
