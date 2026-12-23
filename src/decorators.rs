@@ -236,7 +236,30 @@ pub fn lower(
     if result.emit_skipped || inputs.iter().any(|f| !emitted.contains_key(f.file_name())) {
         return Err(fail("tsrs did not emit all inputs for decorators".into()));
     }
-    if standard && !opts.rewrite_relative_import_extensions.is_true() {
+    if standard {
+        if opts.rewrite_relative_import_extensions.is_true() {
+            // Match tsrs's literal extension rewrites before pruning elided
+            // imports. Only emitted sources can acquire these JS spellings.
+            use tsrs_core::tspath;
+            let rewrites = config.content_mapper_extension_rewrites();
+            let sensitive = config.use_case_sensitive_file_names();
+            for source in selected.sources.values_mut() {
+                if !emitted.contains_key(&source.path) { continue; }
+                let mut aliases = Vec::new();
+                for (spec, target) in &source.imports {
+                    if !tspath::should_rewrite_extension(spec, rewrites, sensitive) { continue; }
+                    let (mut name, mapped) = tspath::rewrite_extension(spec, rewrites, sensitive);
+                    if !mapped {
+                        let ext = tsrs_tsoptions::outputpaths::get_output_extension(spec, opts.jsx);
+                        name = tspath::change_extension(spec, ext);
+                    }
+                    aliases.push((name, target.clone()));
+                }
+                for (name, target) in aliases {
+                    source.imports.entry(name).or_insert(target);
+                }
+            }
+        }
         selected.retain_reachable(Some(&emitted));
         inputs.retain(|f| selected.sources.contains_key(f.file_name()));
     }

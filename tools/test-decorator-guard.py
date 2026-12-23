@@ -179,6 +179,17 @@ console.log(Alias === Direct, Direct === JS, x.test());
         assert (aliases / "types.js").read_text() == sentinel
         assert not (aliases / "service.js").exists()
     print("PASS standard decorator module identity with local paths, .ts and .js imports", flush=True)
+    # Rewriting a runtime .ts specifier to .js must not bring back elided imports.
+    options["rewriteRelativeImportExtensions"] = True
+    (aliases / "tsconfig.json").write_text(json.dumps(dict(compilerOptions=options, files=["main.ts"])))
+    main = aliases / "main.ts"
+    main.write_text(main.read_text().replace('import type { Example }', 'import { type Example }'))
+    for flags in ({}, {"TSN_MODULE_GRAPH_CHECK": str(helper)}):
+        run(tsn, "build", "--no-cache", aliases, "-o", "app", **flags)
+        assert run(work / "app") == expected + b"true true 10\n"
+        (work / "app").unlink()
+        assert (aliases / "types.js").read_text() == sentinel
+    print("PASS rewritten relative specifiers and erased type imports", flush=True)
 
     env["TSN_MODULE_GRAPH_CHECK"] = str(helper)
     assert run(tsn, "run", "standard.mts", stdout_only=True) == expected
