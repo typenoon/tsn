@@ -165,7 +165,7 @@ struct PreparedHir {
     exposed: rustc_hash::FxHashSet<String>,
     siblings: rustc_hash::FxHashSet<String>,
     mods: Vec<hir::Module>,
-    inits: Vec<hir::DeclId>,
+    roots: predict::Roots,
     refused: Option<String>,
     opts: predict::Opts,
     hint_files: hints::Hints,
@@ -541,7 +541,7 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
         eprintln!("error TSN2V2: {r}");
     }
     // module order: a CommonJS node runs its load + export snapshot (hir_cjs.rs)
-    if let Some(api) = api {
+    let exports = if let Some(api) = api {
         if order.iter().any(|f| hir::has_top_level_await(f.as_node())) {
             return Err("--staticlib requires synchronous module initialization (top-level await)".into());
         }
@@ -555,8 +555,8 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
                 ty: hir::HTy::Other,
             }));
         }
-        api.capture(entry, &mut mods)?;
-    }
+        api.capture(entry, &mut mods)?
+    } else { Vec::new() };
     let mut inits: Vec<hir::DeclId> = order.iter().map(|f| if npm.is_cjs(*f) { hir::cjs::esm_id(f.file_name()) } else { hir::init_id(f.file_name()) }).collect();
     // (the runtime's own modules: no closed-world check while they run, emit_c.rs `run_inits`)
     let mut lib_inits = order.iter().filter(|f| nodelib::is_lib_file(**f) || hir::lib_rel(f.file_name()).is_some()).map(|f| hir::init_id(f.file_name())).collect();
@@ -576,7 +576,8 @@ fn prepare_hir(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: 
     // the parallel stages recurse on expression depth like the lowering does on the main thread (whose stack is
     // COMPILER_STACK): their workers get large stacks too (virtual memory; pi's MIR overflowed the 2 MB default)
     let pool = rayon::ThreadPoolBuilder::new().stack_size(V2_WORKER_STACK).build().map_err(|e| format!("cannot start the v2 worker threads: {e}"))?;
-    Ok(PreparedHir { order, all, npm, exposed, siblings, mods, inits, refused, opts, hint_files, pool })
+    let roots = predict::Roots { inits, exports };
+    Ok(PreparedHir { order, all, npm, exposed, siblings, mods, roots, refused, opts, hint_files, pool })
 }
 
 /// Analyze the program's compiled MIR/LIR/specialization facts for `tsn audit` (no C emission or gcc invocation).
@@ -589,8 +590,9 @@ pub fn audit(c: &mut Checker, entry: P<SourceFile>, program: &Program, project_r
     }
     hir::AUDIT_LOCS.store(true, std::sync::atomic::Ordering::Relaxed);
     let _reset = ResetLocs;
-    let PreparedHir { mods, inits, opts, hint_files, pool, .. } = prepare_hir(c, entry, program, false, None)?;
-    let lir = pool.install(|| units::audit_lir(&mods, &inits, opts, &hint_files))?;
+    let api = audit_opts.staticlib.then(|| crate::embed_sig::parse(entry)).transpose()?;
+    let PreparedHir { mods, roots, opts, hint_files, pool, .. } = prepare_hir(c, entry, program, false, api.as_ref())?;
+    let lir = pool.install(|| units::audit_lir(&mods, &roots, opts, &hint_files))?;
     Ok(audit::analyze(&mods, &lir, project_root, audit_opts))
 }
 
@@ -598,14 +600,14 @@ pub fn audit(c: &mut Checker, entry: P<SourceFile>, program: &Program, project_r
 pub fn build(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: bool) -> Result<String, String> {
     let header = crate::embed::header_path(check);
     let api = header.as_ref().map(|_| crate::embed_sig::parse(entry)).transpose()?;
-    let PreparedHir { order, all, npm, exposed, siblings, mods, inits, refused, opts, hint_files, pool } = prepare_hir(c, entry, program, check, api.as_ref())?;
+    let PreparedHir { order, all, npm, exposed, siblings, mods, roots, refused, opts, hint_files, pool } = prepare_hir(c, entry, program, check, api.as_ref())?;
     // static modules (modeval.rs); TSN_V2_STATIC=0 turns them off. TSN_V2_MODULE_INIT=strict (design §10.4): Node's order
     // exactly; by default a module of an import cycle may be static too (deviation D1, docs/deviations.md)
     let id_of = |f: &P<SourceFile>| if npm.is_cjs(*f) { hir::cjs::esm_id(f.file_name()) } else { hir::init_id(f.file_name()) };
     let strict = std::env::var("TSN_V2_MODULE_INIT").is_ok_and(|v| v == "strict");
     let off = std::env::var("TSN_V2_STATIC").is_ok_and(|v| v == "0");
     let cycles = if off {
-        modeval::Cycles { pinned: inits.iter().copied().collect(), ..Default::default() }
+        modeval::Cycles { pinned: roots.inits.iter().copied().collect(), ..Default::default() }
     } else {
         let mut policy = modeval::Cycles::default();
         for f in &order {
@@ -619,9 +621,9 @@ pub fn build(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: bo
         }
         policy
     };
-    let (mut units, module_vars, owner, img, calls) = pool.install(|| units::units(&mods, &inits, opts, &hint_files, cycles))?;
+    let (mut units, module_vars, owner, img, calls) = pool.install(|| units::units(&mods, &roots, opts, &hint_files, cycles))?;
     fncount::apply(&mut units, &owner, &mods)?;   // TSN_V2_FN_COUNT: the counting build
-    let inits: Vec<hir::DeclId> = inits.into_iter().filter(|i| !img.is_static(*i)).collect();
+    let inits: Vec<hir::DeclId> = roots.inits.into_iter().filter(|i| !img.is_static(*i)).collect();
     crate::prof::mark("v2: MIR/LIR/C units");
     // (the entry module: `all` may end with modules only require() or import() loads)
     let esm = mods.iter().find(|m| m.path == entry.file_name()).is_some_and(|m| m.esm);

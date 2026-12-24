@@ -379,7 +379,8 @@ struct PreparedMir {
     resolved: hints::Resolved,
 }
 
-fn prepare_mir(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opts, hint_files: &hints::Hints) -> Result<PreparedMir, String> {
+fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts, hint_files: &hints::Hints) -> Result<PreparedMir, String> {
+    let inits = &roots.inits;
     let mut resolved = hints::resolve(hint_files, mods);
     if !super::heat::on("spec") {
         resolved.by_func.clear();
@@ -466,7 +467,7 @@ fn prepare_mir(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opts,
     let (mut preds, frozen) = if opts.any() && opts.inline && opts.calls && !need_early_preds {
         // Fast path: solve once, run callback specialization directly against solved facts, incrementally update
         // only the specialized copies and their callers, then run `finish_keep` once before inlining.
-        match predict::solve_only(&funcs, inits, opts, &resolved) {
+        match predict::solve_only(&funcs, roots, opts, &resolved) {
             Err(over) => (over, None),
             Ok(mut fz) => {
                 let (copies, changed_callers) = super::inline::specialize_with(&mut funcs, &|fs, fi, _, fv| fz.direct_call_target(fs, opts, fi, fv));
@@ -489,14 +490,14 @@ fn prepare_mir(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opts,
             }
         }
     } else {
-        let (mut preds, mut frozen) = predict::predict_keep(&funcs, inits, opts, &resolved);
+        let (mut preds, mut frozen) = predict::predict_keep(&funcs, roots, opts, &resolved);
         super::types::report(&funcs, &preds);
         super::reach_report::report(&funcs, inits, &preds)?;
         if super::types::drop_proven(&mut funcs, &preds) {
             preds.funcs = rustc_hash::FxHashMap::default();
             preds.clones = Vec::new();
             drop(frozen.take());
-            (preds, frozen) = predict::predict_keep(&funcs, inits, opts, &resolved);
+            (preds, frozen) = predict::predict_keep(&funcs, roots, opts, &resolved);
         }
         if opts.inline && opts.calls {
             let (copies, changed_callers) = super::inline::specialize_with(&mut funcs, &|fs, fi, dst, _| match preds.funcs.get(&fs[fi].id).and_then(|p| p.insts.get(&dst)) {
@@ -516,7 +517,7 @@ fn prepare_mir(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opts,
                         Ok(fz2) => predict::finish_keep(&funcs, fz2, inits, opts, &resolved),
                         Err(over) => (over, None),
                     },
-                    None => predict::predict_keep(&funcs, inits, opts, &resolved),
+                    None => predict::predict_keep(&funcs, roots, opts, &resolved),
                 };
             }
         }
@@ -556,12 +557,12 @@ fn prepare_mir(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opts,
             preds.clones = Vec::new();
             preds = match frozen {
                 Some(fz) => predict::predict_again(&funcs, inits, fz, &prov, opts, &resolved),
-                None => predict::predict(&funcs, inits, opts, &resolved),
+                None => predict::predict(&funcs, roots, opts, &resolved),
             };
         }
     }
     if super::types::drop_proven(&mut funcs, &preds) {
-        preds = predict::predict(&funcs, inits, opts, &resolved);
+        preds = predict::predict(&funcs, roots, opts, &resolved);
     }
     let _ = cold_proto_g(&mut preds, &funcs, true, repeated.as_ref(), loop_callees.as_ref(), opts.pic);
     super::heat::cold_arr_iter(&mut preds, &funcs, repeated.as_ref(), loop_callees.as_ref(), opts.pic);
@@ -633,8 +634,8 @@ fn prepare_mir(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opts,
 }
 
 /// Lower the HIR modules' functions to optimized LIR for `tsn audit` (skips C emission, unit cache, modeval, and Forge).
-pub fn audit_lir(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opts, hint_files: &hints::Hints) -> Result<AuditLir, String> {
-    let prep = prepare_mir(mods, inits, opts, hint_files)?;
+pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts, hint_files: &hints::Hints) -> Result<AuditLir, String> {
+    let prep = prepare_mir(mods, roots, opts, hint_files)?;
     let PreparedMir { funcs, owner, preds, nothrow, repeated, loop_callees, .. } = prep;
     let none: Vec<FuncPred> = funcs.iter().map(FuncPred::none).collect();
     let once = |d: hir::DeclId| repeated.as_ref().is_some_and(|r| !r.contains(&d));
@@ -684,11 +685,12 @@ pub fn audit_lir(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opt
 }
 
 /// Lower the HIR modules' functions to C units, in parallel. Prints cache statistics when $TSN_V2_STATS is set.
-/// `inits`: the module init functions in evaluation order. `opts`: the optimizations (TSN_V2_OPT); `hint_files`: AGO hints.
+/// `roots`: the ordered module inits and any host calls. `opts`: the optimizations (TSN_V2_OPT); `hint_files`: AGO hints.
 /// Also returns the module (index into `mods`) each function and module variable comes from (split emission,
 /// emit_c_split.rs; a hinted clone belongs to its original's module), and what emit_c_layout.rs orders the code by.
-pub fn units(mods: &[hir::Module], inits: &[hir::DeclId], opts: predict::Opts, hint_files: &hints::Hints, mut cycles: super::modeval::Cycles) -> Result<(Vec<Unit>, Vec<hir::DeclId>, rustc_hash::FxHashMap<hir::DeclId, usize>, super::modeval::Image, super::emit_c::layout::Calls), String> {
-    let PreparedMir { funcs, module_vars, mut owner, preds, nothrow, repeated, loop_callees, inlined, layout, resolved } = prepare_mir(mods, inits, opts, hint_files)?;
+pub fn units(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts, hint_files: &hints::Hints, mut cycles: super::modeval::Cycles) -> Result<(Vec<Unit>, Vec<hir::DeclId>, rustc_hash::FxHashMap<hir::DeclId, usize>, super::modeval::Image, super::emit_c::layout::Calls), String> {
+    let inits = &roots.inits;
+    let PreparedMir { funcs, module_vars, mut owner, preds, nothrow, repeated, loop_callees, inlined, layout, resolved } = prepare_mir(mods, roots, opts, hint_files)?;
     let none: Vec<FuncPred> = funcs.iter().map(FuncPred::none).collect();
     let dir = cache_dir();
     let once = |d: hir::DeclId| repeated.as_ref().is_some_and(|r| !r.contains(&d));

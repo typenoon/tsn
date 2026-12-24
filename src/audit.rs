@@ -20,6 +20,8 @@ pub struct Opts {
     pub top: usize,
     /// Include `node_modules/` and built-in runtime modules in findings.
     pub include_deps: bool,
+    /// Analyze the entry as a library called through the generated C ABI.
+    pub staticlib: bool,
     /// ANSI color in human output.
     pub color: bool,
     /// Target `<entry.ts | tsconfig.json | dir>`.
@@ -32,12 +34,13 @@ pub enum ParseResult {
 }
 
 pub const USAGE: &str = "\
-usage: tsn audit [--format json|human] [--top N] [--all] [--include-deps] [--color auto|always|never] <entry.ts | tsconfig.json | dir>
+usage: tsn audit [--staticlib] [--format json|human] [--top N] [--all] [--include-deps] [--color auto|always|never] <entry.ts | tsconfig.json | dir>
 
 Analyze compiled MIR/LIR/specialization facts (without invoking gcc) and report ranked,
 actionable type-divergence and deoptimization diagnostics.
 
 Options:
+  --staticlib            Analyze a .ts or .mts entry with its C ABI exports as roots
   --format json|human    Output format (default: human)
   --top N                Show at most N ranked findings; 0 = all (default: 30)
   --all                  Show all findings (alias for --top 0)
@@ -52,6 +55,7 @@ impl Opts {
         let mut format = Format::Human;
         let mut top: usize = 30;
         let mut include_deps = false;
+        let mut staticlib = false;
         let mut color: Option<bool> = None;
         let mut target: Option<String> = None;
 
@@ -63,6 +67,11 @@ impl Opts {
             }
             if a == "--all" {
                 top = 0;
+                i += 1;
+                continue;
+            }
+            if a == "--staticlib" {
+                staticlib = true;
                 i += 1;
                 continue;
             }
@@ -128,9 +137,12 @@ impl Opts {
             i += 1;
         }
         let target = target.ok_or_else(|| "tsn audit: missing input <entry.ts | tsconfig.json | dir>".to_string())?;
+        if staticlib && !crate::embed::is_entry(&target) {
+            return Err("tsn audit: --staticlib requires a .ts or .mts entry file".into());
+        }
         let tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
         let color = color.unwrap_or(tty && std::env::var_os("NO_COLOR").is_none()) && format == Format::Human;
-        Ok(ParseResult::Run(Opts { format, top, include_deps, color, target }))
+        Ok(ParseResult::Run(Opts { format, top, include_deps, staticlib, color, target }))
     }
 }
 
@@ -1457,7 +1469,7 @@ mod tests {
     }
 
     fn default_opts() -> Opts {
-        Opts { format: Format::Human, top: 30, include_deps: false, color: false, target: "app.ts".into() }
+        Opts { format: Format::Human, top: 30, include_deps: false, staticlib: false, color: false, target: "app.ts".into() }
     }
 
     fn mk_mod(path: &str) -> hir::Module {
@@ -1471,6 +1483,7 @@ mod tests {
         assert!(o.format == Format::Json);
         assert_eq!(o.top, 10);
         assert!(o.include_deps);
+        assert!(!o.staticlib);
         assert_eq!(o.target, "src/main.ts");
 
         let all_args: Vec<String> = ["--all", "tsconfig.json"].iter().map(|s| s.to_string()).collect();
@@ -1485,6 +1498,19 @@ mod tests {
 
         let missing: Vec<String> = ["--format", "json"].iter().map(|s| s.to_string()).collect();
         assert!(Opts::parse(&missing).is_err());
+    }
+
+    #[test]
+    fn staticlib_requires_an_entry() {
+        for entry in ["api.ts", "api.mts"] {
+            let args = ["--staticlib".into(), "--format=json".into(), entry.into()];
+            let ParseResult::Run(o) = Opts::parse(&args).unwrap() else { panic!("expected Run") };
+            assert!(o.staticlib && o.format == Format::Json);
+            assert_eq!(o.target, entry);
+        }
+        for input in ["api.js", "api.d.ts", "api.d.mts", "tsconfig.json", "."] {
+            assert!(Opts::parse(&["--staticlib".into(), input.into()]).is_err());
+        }
     }
 
     #[test]

@@ -38,6 +38,23 @@ pub(super) fn kind(g: &G, a: &AV) -> Option<u32> {
     (ek <= 8 && a.objs.iter().all(|s| g.cls.ta_kind.get(s) == Some(&ek))).then_some(ek)
 }
 
+/// The host copies into an ordinary built-in view before entering JS.
+/// Like `new` in user code, this site summarizes all instances of the
+/// class, including retained copies. Match the constructor too: Buffer
+/// shares Uint8Array's element kind but has a different prototype.
+pub(super) fn embed_view(g: &G, ty: crate::embed_sig::Ty) -> AV {
+    let mut sites = g.cls.ta_fresh.iter().filter_map(|(c, &s)| {
+        let (ctor, _) = g.cls.class[c];
+        let ek = *g.cls.ta_kind.get(&s)?;
+        let &(name, view) = crate::embed_sig::VIEWS.get(ek as usize)?;
+        (view == ty && g.funcs[ctor as usize].name == name).then_some(s)
+    });
+    match (sites.next(), sites.next()) {
+        (Some(s), None) => AV::site(s),
+        _ => AV::top(),
+    }
+}
+
 /// The native call that makes the object, in the constructor of a typed array or DataView class: its element kind
 fn ta_new(f: &mir::Func) -> Option<(ValId, f64)> {
     let mut it = f.blocks.iter().flat_map(|b| b.insts.iter());

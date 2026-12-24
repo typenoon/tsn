@@ -58,11 +58,11 @@ impl Frozen {
 }
 
 /// Run only the whole-program solve (without `hinted_finish`), returning `Frozen` on success or `over_budget` predictions.
-pub fn solve_only(funcs: &[mir::Func], inits: &[DeclId], opts: Opts, hints: &super::super::hints::Resolved) -> Result<Frozen, Predictions> {
+pub fn solve_only(funcs: &[mir::Func], roots: &Roots, opts: Opts, hints: &super::super::hints::Resolved) -> Result<Frozen, Predictions> {
     if !opts.any() {
         return Err(no_predictions(Vec::new()));
     }
-    match solve_program(funcs, inits, opts, None) {
+    match solve_program(funcs, roots, opts, None) {
         Ok(g) => Ok(freeze(g)),
         Err(g) => Err(over_budget(&g, hints.ignored.clone())),
     }
