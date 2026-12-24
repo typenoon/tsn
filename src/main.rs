@@ -207,6 +207,7 @@ fn main_inner() {
         diag::Opts::take(&mut args, cmd_name)
     };
     let quiet_notice = dopts.format == diag::Format::Json;
+    let staticlib = embed::header_path(check).is_some() || audit_opts.as_ref().is_some_and(|o| o.staticlib);
     let audit_project_root = audit_opts.as_ref().map(|ao| infer_project_root(&ao.target));
     if args.get(1).is_some_and(|a| a == "build") {
         // a compiler crash is an internal error (exit 2), reported like any diagnostic
@@ -362,7 +363,7 @@ fn main_inner() {
     let mut config0 = with_package_js(config.with_file_names(roots.clone()));
     let mut program = load_with(if check_js { config } else { config0.with_file_names(roots.clone()) }, &fs);
     let fs = if let Some(selected) = decorators::inputs(program, &roots) {
-        if embed::header_path(check).is_some() {
+        if staticlib {
             eprintln!("tsn: --staticlib requires TypeScript signatures and cannot use the decorator transform");
             std::process::exit(2);
         }
@@ -418,7 +419,7 @@ fn main_inner() {
         // An ABI parameter can be the only reference to a typed array.
         // Discover the provider before erasing type-only references. The
         // linker still roots it only for value uses or an actual view ABI.
-        if embed::header_path(check).is_some() {
+        if staticlib {
             required.push("internal/bytes");
         }
         nodelib::needed(&srcs, &required)

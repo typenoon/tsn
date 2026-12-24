@@ -153,7 +153,7 @@ fn parse(args: &[String], is_run: bool) -> Result<Opts, String> {
         if backend == Some(true) || o.strip {
             return Err("--staticlib requires the C backend and cannot use --strip".into());
         }
-        if !(o.project.ends_with(".ts") || o.project.ends_with(".mts")) || o.project.ends_with(".d.ts") {
+        if !crate::embed::is_entry(&o.project) {
             return Err("--staticlib requires a .ts or .mts entry file".into());
         }
         if !o.out.as_ref().is_some_and(|s| s.ends_with(".a")) {

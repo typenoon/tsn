@@ -10,6 +10,19 @@ pub enum Ty {
     U8, U8Clamped, I8, U16, I16, U32, I32, F32, F64,
 }
 
+/// Built-in views in element kind order (rt/tsn2_bytes.h, TSN2_EK_*).
+pub const VIEWS: [(&str, Ty); 9] = [
+    ("Int8Array", Ty::I8),
+    ("Uint8Array", Ty::U8),
+    ("Uint8ClampedArray", Ty::U8Clamped),
+    ("Int16Array", Ty::I16),
+    ("Uint16Array", Ty::U16),
+    ("Int32Array", Ty::I32),
+    ("Uint32Array", Ty::U32),
+    ("Float32Array", Ty::F32),
+    ("Float64Array", Ty::F64),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signature {
     pub name: String,
@@ -93,18 +106,7 @@ fn annotation(file: P<SourceFile>, names: &Bindings, node: P<Node>, result: bool
         }
         return Err(error(file, id, "TsnHandle requires exactly one local declaration 'type TsnHandle = number'"));
     }
-    let view = match name {
-        "Uint8Array" => Ty::U8,
-        "Uint8ClampedArray" => Ty::U8Clamped,
-        "Int8Array" => Ty::I8,
-        "Uint16Array" => Ty::U16,
-        "Int16Array" => Ty::I16,
-        "Uint32Array" => Ty::U32,
-        "Int32Array" => Ty::I32,
-        "Float32Array" => Ty::F32,
-        "Float64Array" => Ty::F64,
-        _ => return Err(unsupported()),
-    };
+    let (_, view) = VIEWS.iter().copied().find(|&(n, _)| n == name).ok_or_else(unsupported)?;
     if result {
         return Err(error(file, id, &format!("typed array result is unsupported for {label}")));
     }

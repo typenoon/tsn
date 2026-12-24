@@ -15,7 +15,7 @@ if [[ $(uname -s) = Darwin ]]; then
 else
     libs+=(-ldl -pthread)
 fi
-for name in edge queue init; do
+for name in edge queue init params; do
     "$tsn" build --staticlib "$src/$name.ts" -o "$tmp/lib$name.a" "$@"
     "$cc" -std=c11 -O2 -ffp-contract=off -Wall -Werror -I"$tmp" "$src/$name.c" "$tmp/lib$name.a" "${libs[@]}" -o "$tmp/$name"
     for stress in 0 1; do
@@ -28,6 +28,10 @@ for name in edge queue init; do
         fi
     done
 done
+# Only the host reaches fromScript, which also calls sum with a plain array.
+"$tsn" audit --staticlib --format json "$src/params.ts" > "$tmp/audit.json"
+grep -Fq '"function": "sum"' "$tmp/audit.json"
+grep -Fq '"ir_op": "GetElemV"' "$tmp/audit.json"
 # Inspect the budget through a test-only runtime copy. Do not expose a
 # diagnostic entry point in archives linked by real hosts.
 (

@@ -6,7 +6,12 @@ use std::fmt::Write;
 use tsrs_ast::{Kind, SourceFile};
 use tsrs_core::P;
 
+pub const CAPTURE: &str = "__tsn2_embed_capture";
 pub const HEADER: &str = "TSN_INTERNAL_STATICLIB";
+
+pub fn is_entry(path: &str) -> bool {
+    (path.ends_with(".ts") || path.ends_with(".mts")) && !path.ends_with(".d.ts") && !path.ends_with(".d.mts")
+}
 
 // Never allow a check or an inherited environment variable to select an
 // arbitrary header path. Only the driver child receives this private switch.
@@ -151,10 +156,10 @@ impl Api {
         self.exports.iter().chain(&self.imports).any(|s| s.params.iter().any(|t| t.view().is_some()))
     }
 
-    /// The reference must escape before whole-program prediction, inlining
-    /// and dead-code elimination. A native call keeps the generic function
-    /// object reachable with unconstrained inputs, even with no JS call sites.
-    pub fn capture(&self, file: P<SourceFile>, modules: &mut [hir::Module]) -> Result<(), String> {
+    /// Keep each function object reachable and give prediction the calls
+    /// its C wrapper can make, keyed by the very same declaration.
+    pub fn capture(&self, file: P<SourceFile>, modules: &mut [hir::Module]) -> Result<Vec<(hir::DeclId, Vec<Ty>)>, String> {
+        let mut exports = Vec::new();
         let m = modules.iter_mut().find(|m| m.path == file.file_name()).ok_or("missing embedding entry")?;
         let expr = |k| HExpr { k, ty: HTy::Other };
         for (i, sig) in self.exports.iter().enumerate() {
@@ -166,9 +171,10 @@ impl Api {
                 return Err(format!("--staticlib requires a fixed function binding for {}", sig.name));
             }
             let args = vec![expr(EK::Num(i as f64)), expr(EK::FuncRef(id))];
-            m.init.push(HStmt::Expr(expr(EK::Call(Callee::Native("__tsn2_embed_capture".into(), 2), args))));
+            m.init.push(HStmt::Expr(expr(EK::Call(Callee::Native(CAPTURE.into(), 2), args))));
+            exports.push((id, sig.params.clone()));
         }
-        Ok(())
+        Ok(exports)
     }
 
     pub fn header(&self) -> String {

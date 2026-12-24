@@ -83,6 +83,10 @@ the last frame in `frame.ppm` in the working directory. It needs `rustc` and
 a matching `tsn` on `PATH` (or set `TSN` to an absolute executable path).
 It requires no display or GPU.
 
+Run `tsn audit --staticlib game.ts` to analyze the same exports without
+building the archive. The compiler uses the argument types enforced by the
+C wrappers together with any calls from TypeScript.
+
 ## Memory and latency
 
 The static library starts with a 1 MiB allocation budget for the young

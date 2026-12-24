@@ -2741,6 +2741,9 @@ impl<'a> G<'a> {
         }
         match &i.op {
             Op::Class(..) | Op::Construct(..) if class::handles(i) => class::transfer(self, fi, i),
+            // Only the generated C wrapper sees this reference. Its call
+            // is seeded in solve_program. Other escapes still widen it.
+            Op::Native(n, _) if n == crate::embed::CAPTURE => AV::prim(P_UNDEF),
             Op::Native(n, xs) if n.starts_with("__tsn2_js_") && n != "__tsn2_js_install_array" => {
                 let avs: Vec<AV> = xs.iter().map(|&x| v(self, x)).collect();
                 match self.lib_native(fi, i.dst, n, &avs) {
@@ -5091,9 +5094,15 @@ pub fn sccs(n: usize, edges: &[Vec<u32>]) -> Vec<Vec<u32>> {
 // ---------------------------------------------------------------------------------------------------------------------
 // the driver of the analyses
 
-/// All predictions for a program. `inits`: the module init functions in evaluation order.
-pub fn predict(funcs: &[mir::Func], inits: &[DeclId], opts: Opts, hints: &super::hints::Resolved) -> Predictions {
-    predict_keep(funcs, inits, opts, hints).0
+/// Calls made by the runtime: module initializers in evaluation order,
+/// then (for --staticlib) any number of calls through the C wrappers.
+pub struct Roots {
+    pub inits: Vec<DeclId>,
+    pub exports: Vec<(DeclId, Vec<crate::embed_sig::Ty>)>,
+}
+
+pub fn predict(funcs: &[mir::Func], roots: &Roots, opts: Opts, hints: &super::hints::Resolved) -> Predictions {
+    predict_keep(funcs, roots, opts, hints).0
 }
 
 fn no_predictions(notes: Vec<String>) -> Predictions {
@@ -5157,16 +5166,16 @@ fn site_kind(op: &Op, fidx: &FxHashMap<DeclId, u32>) -> Option<SiteKind> {
 }
 
 /// `predict`, and the solved state for `predict_again` (None when the budget ran out).
-pub fn predict_keep(funcs: &[mir::Func], inits: &[DeclId], opts: Opts, hints: &super::hints::Resolved) -> (Predictions, Option<Frozen>) {
+pub fn predict_keep(funcs: &[mir::Func], roots: &Roots, opts: Opts, hints: &super::hints::Resolved) -> (Predictions, Option<Frozen>) {
     if !opts.any() {
         return (no_predictions(Vec::new()), None);
     }
-    let g = match solve_program(funcs, inits, opts, None) {
+    let g = match solve_program(funcs, roots, opts, None) {
         Ok(g) => g,
         Err(g) => return (over_budget(&g, hints.ignored.clone()), None),
     };
     let (g, mut p) = hinted_finish(g, opts, hints);
-    p.calls = calls::init_calls(&g, inits);
+    p.calls = calls::init_calls(&g, &roots.inits);
     let strict = std::env::var("TSN_V2_HOT").is_ok_and(|v| v == "strict");
     if !strict
         && let Some(sc) = g.ctr_scan.get()
@@ -5182,7 +5191,8 @@ pub fn predict_keep(funcs: &[mir::Func], inits: &[DeclId], opts: Opts, hints: &s
 
 /// The whole-program solve. `assumed`: the module variables known initialized (None: found by `initialized_mod_vars`).
 /// Err: the work budget ran out (the facts are incomplete).
-fn solve_program<'a>(funcs: &'a [mir::Func], inits: &[DeclId], opts: Opts, assumed: Option<FxHashSet<DeclId>>) -> Result<G<'a>, G<'a>> {
+fn solve_program<'a>(funcs: &'a [mir::Func], roots: &Roots, opts: Opts, assumed: Option<FxHashSet<DeclId>>) -> Result<G<'a>, G<'a>> {
+    let inits = &roots.inits;
     let (size, budget) = budget_of(funcs);
     let mut fidx = FxHashMap::default();
     for (i, f) in funcs.iter().enumerate() {
@@ -5319,6 +5329,20 @@ fn solve_program<'a>(funcs: &'a [mir::Func], inits: &[DeclId], opts: Opts, assum
         }
     }
     g.seal_init();
+    (g.ro, g.ro_alias, g.tonly) = ro::ro_program_full(funcs, &fidx, &g.rets, opts);
+    // A host call is one more caller. Use the full ABI argument list even
+    // when `arguments` lowered the function to a single rest parameter.
+    for (id, params) in &roots.exports {
+        use crate::embed_sig::Ty;
+        let args: Vec<_> = params.iter().map(|&ty| match ty {
+            Ty::Number => AV::num(Range::ANY),
+            Ty::Boolean => AV::prim(P_BOOL),
+            Ty::Handle => AV::num(Range::U32),
+            Ty::Void => unreachable!(),
+            view => ta::embed_view(&g, view),
+        }).collect();
+        g.enter_fn(fidx[id], &args, &AV::prim(P_UNDEF));
+    }
     if let Some(a) = assumed {
         g.initialized = a;
         let mut ok = g.solve();
@@ -5353,7 +5377,6 @@ fn solve_program<'a>(funcs: &'a [mir::Func], inits: &[DeclId], opts: Opts, assum
             }
         }
     }
-    (g.ro, g.ro_alias, g.tonly) = ro::ro_program_full(funcs, &fidx, &g.rets, opts);
     g.initialized = initialized_mod_vars(funcs, &fidx, inits, &vec![Vec::new(); nf + 1], None, None);
     let mut queued_all = false;
     let mut rounds = 0;
@@ -7614,6 +7637,86 @@ mod tests {
         assert!(Opts::parse("bogus").is_err());
         assert!(!Opts::parse("eager,noek").unwrap().ek);
     }
+
+    /// A minimal typed array constructor, one exported function and its
+    /// capture. Extra init instructions can use v3, the function object.
+    fn embed_program(extra: Vec<Op>) -> (Vec<mir::Func>, Roots) {
+        use crate::embed_sig::Ty;
+        fn func(id: u64, name: &str, kind: FnKind, ops: Vec<Op>) -> mir::Func {
+            let nparams = ops.iter().filter(|op| matches!(op, Op::Param(_))).count() as u32;
+            let tys = ops.iter().map(mir::op_ty).collect();
+            let term = Term::Return(ops.len() as u32 - 1);
+            let insts = ops.into_iter().enumerate().map(|(i, op)| mir::Inst {
+                dst: i as u32, op, hint: crate::hir::HTy::Other, exc: mir::Exc::None, src: u32::MAX,
+            }).collect();
+            mir::Func {
+                id: DeclId(id), name: name.into(), kind, nparams, tys, is_init: kind == FnKind::Init,
+                blocks: vec![mir::Block { params: vec![], insts, term }], rest: false,
+                length: nparams, inst_hint: 0, ncaptures: 0, gk: crate::hir::GenKind::None, locs: vec![],
+            }
+        }
+        let ctor = func(1, "Float32Array", FnKind::ClassBase, vec![
+            Op::NewTarget, Op::Const(Const::Num(7.0)), Op::Native("__tsn2_ta_new".into(), vec![0, 1]),
+        ]);
+        let export = func(2, "update", FnKind::Normal, vec![
+            Op::Param(0), Op::Param(1), Op::Param(2), Op::Param(3), Op::This,
+            Op::SetElem(0, 1, 2), Op::GetElem(0, 1),
+        ]);
+        let mut init = vec![
+            Op::MakeClosure(ctor.id, vec![]), Op::Class(mir::ClassOp::MakeClass { derived: false }, vec![0]),
+            Op::Const(Const::Num(0.0)), Op::FuncObj(export.id), Op::Native(crate::embed::CAPTURE.into(), vec![2, 3]),
+        ];
+        init.extend(extra);
+        init.push(Op::Const(Const::Undef));
+        let init = func(3, "<module init>", FnKind::Init, init);
+        let roots = Roots { inits: vec![init.id], exports: vec![(export.id, vec![Ty::F32, Ty::Handle, Ty::Number, Ty::Boolean])] };
+        (vec![init, ctor, export], roots)
+    }
+
+    #[test]
+    fn embed_capture_specializes_the_host_call() {
+        use crate::lir::{self, LOp};
+        use crate::lir_opt::OOp;
+        let (funcs, roots) = embed_program(vec![]);
+        let g = solve_program(&funcs, &roots, Opts::ALL, None).ok().unwrap();
+        assert!(!g.fn_esc[2]);
+        assert_eq!(g.vals[2][1..5], [AV::num(Range::U32), AV::num(Range::ANY), AV::prim(P_BOOL), AV::prim(P_UNDEF)]);
+        let preds = finish(&g, Opts::ALL, &[]);
+        let f = &funcs[2];
+        let l = lir::specialize(f, &mut lir::Strings::default(), &preds.funcs[&f.id], &Default::default());
+        crate::lir_verify::check(&l).unwrap();
+        let ops = || l.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op));
+        assert!(ops().any(|op| matches!(op, LOp::Opt(OOp::TaGet(_, _, 7, _)))));
+        assert!(ops().any(|op| matches!(op, LOp::Opt(OOp::TaSet(_, _, _, 7)))));
+        assert!(!ops().any(|op| matches!(op, LOp::GetElemV(..) | LOp::SetElemV(..))));
+    }
+
+    #[test]
+    fn embed_call_joins_js_arguments_and_receiver() {
+        let (funcs, roots) = embed_program(vec![
+            Op::NewArr(vec![]), Op::Const(Const::Str("x".into())), Op::Call(3, 5, vec![5, 2, 6]),
+        ]);
+        let g = solve_program(&funcs, &roots, Opts::ALL, None).ok().unwrap();
+        let v = &g.vals[2];
+        assert!(!g.fn_esc[2] && !v[0].top);
+        assert_eq!(v[0].objs.len(), 2);
+        assert_eq!(ta::kind(&g, &v[0]), None);
+        assert_eq!(v[2], AV::prim(P_NUM | P_STR));
+        assert_eq!(v[3], AV::prim(P_BOOL | P_UNDEF));
+        assert_eq!(v[4].prim, P_UNDEF);
+        assert_eq!(v[4].objs, g.vals[0][5].objs);
+    }
+
+    #[test]
+    fn embed_capture_does_not_mask_other_escapes() {
+        let (funcs, roots) = embed_program(vec![
+            Op::Global("globalThis".into()), Op::SetProp(5, "callback".into(), 3),
+        ]);
+        let g = solve_program(&funcs, &roots, Opts::ALL, None).ok().unwrap();
+        assert!(g.fn_esc[2]);
+        assert!(g.vals[2][..5].iter().all(|v| v.top));
+    }
+
     #[test]
     fn guarded_predicate_budget_counts_direct_users_and_clones() {
         let leaf = DeclId(7);
