@@ -2,6 +2,35 @@
 
 Use the [inventory](../tools/node-compat/gaps.tsv) to find candidates and a differential test to establish behavior. The reference for the inventory is **Node v24.22.2 on Linux x86-64**. Node and TypeScript are development tools here. Programs compiled by tsn do not need them installed.
 
+## Migrating a Bun project
+
+Run any bundler plugins or custom source transforms in your build step. tsn accepts
+JavaScript entry points (`.js`, `.mjs`, `.cjs`) and has no Bun plugin hook. For
+example, after your transform emits an ES module, compare the same input on Node
+and in the native build.
+
+```sh
+node dist/main.mjs
+tsn build dist/main.mjs -o app
+./app
+```
+
+Keep TypeScript as the entry point when you need its signatures for
+[`--staticlib`](embedding.md). For an executable, ordinary TypeScript projects
+using standard decorators can also go straight to tsn. A custom transform such
+as one injecting dependency metadata still runs before tsn.
+
+Move any remaining Bun globals behind an adapter. Test that adapter with the
+same requests and data as the original program.
+
+| Bun API | Starting point |
+| --- | --- |
+| `Bun.file` | Read files with `node:fs/promises` or stream them with `node:fs`. |
+| `Bun.serve` | Use `node:http` and adapt the request and response objects. |
+| `Bun.sleep` | Use `setTimeout` from `node:timers/promises`. |
+| `Bun.CryptoHasher` | Check the required algorithm with `node:crypto` and use `createHash`. |
+| `Bun.randomUUIDv5`, `Bun.escapeHTML`, `Bun.XML` | Choose compatible libraries. Check namespace and name handling, escaping rules and parser options respectively. |
+
 ## Check behavior by module
 
 The compiler recognizes all 58 public builtins in the reference release. Some have only a few working operations. For example, `node:cluster` can configure the primary process, but cannot start workers. Use the [operation probes](../tools/node-compat/probe.mjs) to check one call per module in isolation. Each probe runs a separate TypeScript program on Node, builds an executable with tsn, then compares its exit status and standard output.
