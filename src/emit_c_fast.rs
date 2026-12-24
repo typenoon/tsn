@@ -2238,7 +2238,8 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
         let arr = format!("{{ TsnArr2 *A_ = (TsnArr2 *)tsn2_o({x}); if (__builtin_expect(!tsn2_arr_tagged(A_){num}, 0)) goto {miss};{mark} E{g}_{k} = tsn2_arr_buf(A_); N{g}_{k} = A_->len; }}");
         let len: String = len_sites.iter().filter(|s| s.0 == k).map(|(_, n)| format!(" || !tsn2p_talen_hit({x}, pic{})", site(f, *n))).collect();
         let blen: String = blen_sites.iter().filter(|s| s.0 == k).map(|(_, n)| format!(" || !tsn2p_blen_hit({x}, pic{})", site(f, *n))).collect();
-        let ta = format!("TsnTA2 *T_ = tsn2_ta({x}); if (__builtin_expect(T_->len > UINT32_MAX{len}{blen}, 0)) goto {miss}; P{g}_{k} = tsn2_ta_ptr(T_); N{g}_{k} = (uint32_t)T_->len;");
+        // An empty (possibly detached) view has no accessible element. Don't form a pointer from a null buffer.
+        let ta = format!("TsnTA2 *T_ = tsn2_ta({x}); if (__builtin_expect(T_->len > UINT32_MAX{len}{blen}, 0)) goto {miss}; P{g}_{k} = T_->len ? tsn2_ta_ptr(T_) : NULL; N{g}_{k} = (uint32_t)T_->len;");
         match a.ta {
             Ta::No => {
                 let _ = writeln!(o, "  if (__builtin_expect(!tsn2_isarr({x}), 0)) goto {miss};\n  {arr}");
@@ -3246,6 +3247,35 @@ mod tests {
             rest_local: false, inst_hint: 0, length: 2, ptys: vec![LTy::V, LTy::I64], rty: LTy::V,
             locals: vec![], shapes: vec![], mods: vec![], hint: None, rcon: None, gk: Default::default(), locs: vec![],
         }
+    }
+
+    #[test]
+    fn integer_copy_hoists_conditional_float_views_only_with_a_guard() {
+        use LTy::{Bool, F64, I64, V};
+        let mut f = field_loop(vec![], false);
+        f.ptys.push(V);
+        f.nparams = 3;
+        f.tys = vec![V, I64, V, F64, F64, Bool, F64, V];
+        let inst = |dst, op| LInst { dst, op, exc: LExc::None, src: 0 };
+        f.blocks = vec![
+            LBlock { params: vec![], insts: (0..3).map(|v| inst(v, LOp::Param(v))).collect(), term: LTerm::Jump(1, vec![]) },
+            LBlock { params: vec![], insts: vec![
+                inst(3, LOp::Opt(OOp::TaGet(0, 1, 6, 1))), inst(4, LOp::ConstF64(0.0)),
+                inst(5, LOp::F64Cmp(BinOp::Lt, 3, 4)),
+            ], term: LTerm::Branch(5, 1, vec![], 2, vec![]) },
+            LBlock { params: vec![], insts: vec![
+                inst(6, LOp::Opt(OOp::TaGet(2, 3, 7, 1))), inst(7, LOp::Opt(OOp::TaSet(2, 3, 6, 7))),
+            ], term: LTerm::Jump(1, vec![]) },
+        ];
+        let emit = |f: &LFunc| plan(f, &emit_gc::frame(f), &Strings::default(), &switch::Switches::new(f)).text;
+        let code = emit(&f);
+        let (entry, body) = code.split_once("f1i_1:;").unwrap();
+        assert!(entry.contains("!tsn2p_is_ta(v2, 7), 0)) goto p1g"));
+        assert!(entry.contains("T_->len ? tsn2_ta_ptr(T_) : NULL"));
+        assert!(body.contains("tsn2p_tast(P1i_1, J1i_3, 7,"));
+        assert!(body.contains(">= N1i_1"));
+        f.blocks[1].insts[0].op = LOp::Opt(OOp::TaGet(0, 1, 8, 1));
+        assert!(!emit(&f).contains("f1i_1:;")); // no integer array
     }
 
     #[test]

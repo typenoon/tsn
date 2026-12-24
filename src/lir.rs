@@ -424,6 +424,14 @@ pub fn specialize(m: &mir::Func, strs: &mut Strings, pred: &FuncPred, nothrow: &
         s.out.blocks[bi].term = t;
     }
     super::lir_contract::finish(&mut s);
+    if !s.opt.unused_pins.is_empty() {
+        for v in super::emit_c::reads(&s.out) {
+            s.opt.unused_pins.remove(&v);
+        }
+        for b in &mut s.out.blocks {
+            b.insts.retain(|i| !s.opt.unused_pins.contains(&i.dst));
+        }
+    }
     s.out
 }
 

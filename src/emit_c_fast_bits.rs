@@ -149,8 +149,11 @@ impl Loop<'_> {
         let uses = self.num_uses(&ops);
         let mut all: Vec<Root> = insts().filter(|i| matches!(i.op, LOp::GetElemV(..) | LOp::SetElemV(..) | LOp::Opt(OOp::TaGet(..) | OOp::TaSet(..) | OOp::DvGet { .. }))).filter_map(|i| self.root(access(&i.op)?.0)).collect();
         let known = self.arrays(&all);
-        let kinds: Vec<Root> = known.iter().filter(|x| matches!(x.ta, Ta::Kind(0..=6) | Ta::Dv)).map(|x| x.root).collect();
-        all = known.into_iter().filter(|x| x.ta == Ta::Any).map(|x| x.root).collect();
+        // In an integer copy also guard invariant float views used only on some paths (e.g. after continue).
+        // A guard miss takes the general copy. Float views alone don't warrant an integer copy.
+        let has_int = known.iter().any(|x| matches!(x.ta, Ta::Kind(0..=6) | Ta::Dv));
+        let views = known.iter().filter(|x| matches!(x.ta, Ta::Kind(_) | Ta::Dv)).map(|x| x.root);
+        all = known.iter().filter(|x| x.ta == Ta::Any).map(|x| x.root).collect();
         // Some(whether they are certainly numbers): of the elements of `r`
         let numeric = |r: Root| -> Option<bool> {
             // elements, and the parameters they come to
@@ -194,7 +197,7 @@ impl Loop<'_> {
         }
         // not used on every turn: a number when used
         let more: Vec<Root> = all.into_iter().filter(|r| !main.contains(r) && numeric(*r) == Some(true)).collect();
-        (number || !more.is_empty() || !kinds.is_empty()).then(|| main.into_iter().chain(more).chain(kinds).collect())
+        (number || !more.is_empty() || has_int).then(|| main.into_iter().chain(more).chain(views).collect())
     }
 
     /// The largest an int64 of the copy may be, from constants and 32-bit values.
