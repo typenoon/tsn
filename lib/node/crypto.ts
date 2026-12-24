@@ -1,5 +1,5 @@
 // node:crypto for v2: createHash / createHmac / hash (md5, sha1, sha224, sha256, sha384, sha512), randomBytes, randomFillSync,
-// randomInt, randomUUID, getRandomValues, timingSafeEqual, getHashes, getCiphers (the names of the ciphers
+// randomInt, randomUUID, getRandomValues, timingSafeEqual, getHashes, getCurves, getCiphers (the names of the ciphers
 // internal/crypto_keys.ts's Cipheriv / Decipheriv handle), and argon2 / argon2Sync / createECDH (functions, as in Node, that
 // say they are not here when called). The digests run natively (rt/tsn2_hash.h); the hash
 // state lives in a Uint8Array this module holds. Strings are hashed as their bytes in the given encoding (default utf8, a lone
@@ -312,6 +312,12 @@ export function getCiphers(): string[] {
   return ciphers();
 }
 
+declare function __tsn2_ossl_curve_names(): string;
+export function getCurves(): string[] {
+  const names = __tsn2_ossl_curve_names();
+  return names === "" ? [] : names.split("\n").sort();
+}
+
 // ---- Argon2 (Node 24.7+): argon2(algorithm, parameters, callback) and argon2Sync(algorithm, parameters) ----
 // Key derivation without a password-hashing primitive is not here (PBKDF2 and HKDF above are): these are functions, as in
 // Node (a feature test looking for them finds them), and a program that derives with them gets the error rather than a
@@ -557,7 +563,7 @@ export class X509Certificate extends X509Base {
 }
 
 export default {
-  createHash: createHash, createHmac: createHmac, pbkdf2Sync: pbkdf2Sync, pbkdf2: pbkdf2, hkdfSync: hkdfSync, hkdf: hkdf, diffieHellman, hash: hash, Hash: Hash, Hmac: Hmac, getHashes: getHashes, getCiphers: getCiphers, argon2: argon2, argon2Sync: argon2Sync, createECDH: createECDH, randomBytes: randomBytes, pseudoRandomBytes: pseudoRandomBytes, randomFillSync: randomFillSync, randomFill: randomFill,
+  createHash: createHash, createHmac: createHmac, pbkdf2Sync: pbkdf2Sync, pbkdf2: pbkdf2, hkdfSync: hkdfSync, hkdf: hkdf, diffieHellman, hash: hash, Hash: Hash, Hmac: Hmac, getHashes: getHashes, getCiphers: getCiphers, getCurves: getCurves, argon2: argon2, argon2Sync: argon2Sync, createECDH: createECDH, randomBytes: randomBytes, pseudoRandomBytes: pseudoRandomBytes, randomFillSync: randomFillSync, randomFill: randomFill,
   getRandomValues: getRandomValues, randomInt: randomInt, randomUUID: randomUUID, timingSafeEqual: timingSafeEqual, webcrypto: webcrypto, subtle: subtle,
   KeyObject, createPrivateKey, createPublicKey, createSecretKey, Sign, Verify, createSign, createVerify, sign, verify,
   generateKeyPairSync, generateKeyPair, X509Certificate, Cipheriv, Decipheriv, createCipheriv, createDecipheriv, constants,

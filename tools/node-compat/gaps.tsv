@@ -22,7 +22,6 @@ export	crypto	generateKeySync
 export	crypto	generatePrime
 export	crypto	generatePrimeSync
 export	crypto	getCipherInfo
-export	crypto	getCurves
 export	crypto	getDiffieHellman
 export	crypto	getFips
 export	crypto	getMacs

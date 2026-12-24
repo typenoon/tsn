@@ -7,6 +7,8 @@
 #define TSN2_OSSL_H
 #include <dlfcn.h>
 typedef int (*TsnOsslPw)(char *, int, int, void *);
+// EC_builtin_curve in OpenSSL's public ec.h. Keep the comment pointer for the array stride.
+typedef struct { int nid; const char *comment; } TsnOsslCurve2;
 #define TSN2_OSSL_FNS(F) \
   F(unsigned long, ERR_get_error, (void)) F(void, ERR_clear_error, (void)) F(void, ERR_error_string_n, (unsigned long, char *, size_t)) \
   F(const char *, ERR_lib_error_string, (unsigned long)) F(const char *, ERR_reason_error_string, (unsigned long)) \
@@ -47,7 +49,12 @@ typedef int (*TsnOsslPw)(char *, int, int, void *);
   F(int, EC_KEY_check_key, (const void *)) F(int, EVP_PKEY_set1_EC_KEY, (void *, void *)) \
   F(void, ERR_new, (void)) F(void, ERR_set_debug, (const char *, int, const char *)) F(void, ERR_set_error, (int, int, const char *, ...))
 #define TSN2_OSSL_PTR(ret, name, args) ret (*name) args;
-typedef struct { int state; TSN2_OSSL_FNS(TSN2_OSSL_PTR) } TsnOssl2;   // state: 0 not tried, 1 loaded, -1 missing
+typedef struct {
+  int state;   // 0 not tried, 1 loaded, -1 missing
+  TSN2_OSSL_FNS(TSN2_OSSL_PTR)
+  size_t (*EC_get_builtin_curves)(TsnOsslCurve2 *, size_t);
+  const char *(*OBJ_nid2sn)(int);
+} TsnOssl2;
 #undef TSN2_OSSL_PTR
 TSN2_VAR TsnOssl2 tsn2_ossl;
 
@@ -72,6 +79,11 @@ TSN2_FN bool tsn2_ossl_load(void) {
 #define TSN2_OSSL_SYM(ret, name, args) if (h && !(*(void **)(&o->name) = dlsym(h, #name))) o->state = -1;
     TSN2_OSSL_FNS(TSN2_OSSL_SYM)
 #undef TSN2_OSSL_SYM
+    // A missing enumeration API must not disable unrelated ciphers or signatures.
+    if (h) {
+      *(void **)(&o->EC_get_builtin_curves) = dlsym(h, "EC_get_builtin_curves");
+      *(void **)(&o->OBJ_nid2sn) = dlsym(h, "OBJ_nid2sn");
+    }
   }
   if (o->state < 0) { tsn2_unsup("crypto ciphers, keys and signatures without the system's OpenSSL 3 (libcrypto.so.3)"); return false; }
   o->ERR_clear_error();
@@ -147,6 +159,30 @@ TSN2_FN TsnV __tsn2_ossl_cipher_names(void) {
   TsnSB2 b = {0};
   tsn2_ossl.EVP_CIPHER_do_all_sorted(tsn2_ossl_cipher_name_each, &b);
   tsn2_ossl.ERR_clear_error();   // (the fetches of the ciphers no provider has)
+  return tsn2_sv(tsn2_sb_done(&b));
+}
+// getCurves uses OpenSSL's case-sensitive short names. The set depends on the loaded library.
+TSN2_FN TsnV __tsn2_ossl_curve_names(void) {
+  if (!tsn2_ossl_load()) return TSN2_UNDEF;
+  TsnOssl2 *o = &tsn2_ossl;
+  if (!o->EC_get_builtin_curves || !o->OBJ_nid2sn) {
+    tsn2_unsup("crypto.getCurves without OpenSSL curve enumeration");
+    return TSN2_UNDEF;
+  }
+  TsnSB2 b = {0};
+  size_t count = o->EC_get_builtin_curves(NULL, 0);
+  if (count) {
+    TsnOsslCurve2 *curves = (TsnOsslCurve2 *)calloc(count, sizeof *curves);
+    if (!curves) tsn2_oom();
+    size_t n = o->EC_get_builtin_curves(curves, count);
+    for (size_t i = 0; i < n && i < count; i++) {
+      const char *name = o->OBJ_nid2sn(curves[i].nid);
+      if (!name || !*name) continue;
+      if (b.n) tsn2_sb_unit(&b, '\n');
+      tsn2_sb_cs(&b, name);
+    }
+    free(curves);
+  }
   return tsn2_sv(tsn2_sb_done(&b));
 }
 // a context (its address): -1 a bad iv, -2 a bad key length, null an OpenSSL error. iv: null for none
