@@ -103,7 +103,9 @@ typedef struct TsnGcHdr2 { uint32_t words; uint8_t kind, mark; uint16_t aux; } T
 #define TSN2_LARGE_BYTES (32u << 10) // larger blocks get a block of their own (not bumped through a hole)
 #define TSN2_MQ 16                   // (a power of two)
 #define TSN2_HOLE_GRANULES 4096      // a hole taken from the top of the heap: 32 KiB
-#define TSN2_HOLE_MIN 16             // the smallest free block that is bumped through (128 bytes)
+// List holes and reuse promotion remainders down to 40 bytes. A hole used for
+// bump allocation must also accommodate the 32-byte TSN2_ZERO_SLACK below.
+#define TSN2_HOLE_MIN 5
 // Dedicated nursery (Bartlett mostly-copying): page-tiled contiguous region separate from [lo, hi)
 #define TSN2_NPAGE_SHIFT 12
 #define TSN2_NPAGE_BYTES ((size_t)1 << TSN2_NPAGE_SHIFT)   // 4 KiB nursery page granularity
