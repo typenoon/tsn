@@ -9,6 +9,7 @@ import { cacheDirectory, cCompiler, coreBinary, exitStatus, isFile, missingCompi
 
 const usage = `usage: tsn run [--watch] [--no-cache] [--release] [--cc-flag F]... [--backend c|forge] [--format json] [--max-errors N] [-v] <entry.ts | tsconfig.json | dir> [--] [args...]
        tsn build [--no-cache] [--release] [--strip] [--cc-flag F]... [--backend c|forge] [-v] <entry.ts | tsconfig.json | dir> -o <executable>
+       tsn build --staticlib [--rust-bindings] <entry.ts> -o <library.a>  (C backend, also writes library.h and optionally library.rs)
   (default backend: forge, fast to build, where available; --release: the C backend, optimized by the C compiler)`;
 
 const commonFlags = "  --cc-flag F pass F to the C compiler\n"
@@ -107,6 +108,16 @@ function invokeCore(core: string, args: string[], env: NodeJS.ProcessEnv = proce
   const child = spawnSync(core, args, { stdio: "inherit", env });
   if (child.error) throw new Error(`cannot run ${core}: ${child.error.message}`);
   return child.status ?? 2;
+}
+
+export function buildCommand(args: string[]): number {
+  // The core validates and publishes the archive and all companion files.
+  // Never send this through the single-executable cache or rewrite its -o.
+  if (args.includes("--staticlib") || args.includes("--rust-bindings")) {
+    return invokeCore(coreBinary(), ["build", ...args]);
+  }
+  return args.includes("-o") && !args.includes("--emit-c")
+    ? driver("build", args) : coreCommand("build", args);
 }
 
 export function coreCommand(command: string, args: string[]): number {
@@ -279,10 +290,11 @@ export function driver(command: string, args: string[]): number {
   const run = command === "run";
   if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
     const watched = run ? "  --watch     rebuild and rerun when a source file changes\n" : "";
-    const stripped = run ? "" : "  --strip     strip the executable after linking (needs `strip`; the smallest binaries)\n";
+    const buildFlags = run ? "" : "  --rust-bindings  generate Rust declarations beside the --staticlib C header\n"
+      + "  --strip     strip the executable after linking (needs `strip`; the smallest binaries)\n";
     console.log(usage + "\n\n" + watched + "  --no-cache  always rebuild\n"
       + "  --release   the C backend, optimized by the C compiler (slower to build, smaller and faster to run)\n"
-      + stripped + commonFlags + "Cache: $TSN_CACHE_DIR or ~/.cache/tsn (executables by content fingerprint; at most 64 kept)");
+      + buildFlags + commonFlags + "Cache: $TSN_CACHE_DIR or ~/.cache/tsn (executables by content fingerprint; at most 64 kept)");
     return args.length === 0 ? 2 : 0;
   }
   let opts: Options;

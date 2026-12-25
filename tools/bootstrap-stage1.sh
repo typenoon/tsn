@@ -220,6 +220,27 @@ parity() {
 parity 0 version --version
 parity 0 help --help
 parity 0 run-help run --help
+parity 0 archive-help build --help --staticlib
+parity 2 bindings-without-archive build --rust-bindings "$scratch/hello.ts" -o "$scratch/wrong.a"
+cat > "$scratch/host.ts" <<'TS'
+export function length(text: string): number { return text.length; }
+TS
+for stage in original native release; do
+    case "$stage" in
+        original) compiler="$stage0";;
+        native) compiler="$out/tsn-stage2";;
+        release) compiler="$out/release/tsn-stage2";;
+    esac
+    mkdir "$scratch/abi-$stage"
+    "$compiler" build --staticlib --rust-bindings --cc-flag -O0 --cc-flag -ffp-contract=off \
+        "$scratch/host.ts" -o "$scratch/abi-$stage/libhost.a"
+    for suffix in a h rs; do test -s "$scratch/abi-$stage/libhost.$suffix"; done
+    if [[ $stage != original ]]; then
+        for suffix in h rs; do
+            compare "$stage embedding $suffix" "$scratch/abi-original/libhost.$suffix" "$scratch/abi-$stage/libhost.$suffix"
+        done
+    fi
+done
 # Compare full entries as well as titles, including performance diagnostics.
 "$stage0" explain --list > "$scratch/codes"
 test -s "$scratch/codes"

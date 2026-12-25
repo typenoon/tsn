@@ -1,11 +1,12 @@
 import process from "node:process";
 import { explain } from "./catalog.ts";
-import { coreCommand, driver } from "./driver.ts";
+import { buildCommand, coreCommand, driver } from "./driver.ts";
 import { version } from "./env.ts";
 import { report } from "./report.ts";
 
 const usage = `usage: tsn run [options] <entry.ts | tsconfig.json | dir> [--] [args...]   compile (cached), link and run
        tsn build <entry.ts | tsconfig.json | dir> -o <executable>              write an executable
+       tsn build --staticlib [--rust-bindings] <entry.ts> -o <library.a>       write an archive, C header and optional Rust declarations
        tsn build <entry.ts | tsconfig.json | dir>                              write the C (TSN_OUT, default out.c)
        tsn check <entry.ts | tsconfig.json | dir>                              type check and verify compilation
        tsn audit [options] <entry.ts | tsconfig.json | dir>                    audit LIR for type-divergence & deopts
@@ -36,9 +37,7 @@ ${optionsHint}; opt out of anonymous telemetry with TSN_NO_TELEMETRY=1 or DO_NOT
     case "explain": return explain(rest);
     case "report": return report(rest);
     case "run": return driver(command, rest);
-    case "build":
-      return rest.includes("-o") && !rest.includes("--emit-c")
-        ? driver(command, rest) : coreCommand(command, rest);
+    case "build": return buildCommand(rest);
     case "check": case "audit": return coreCommand(command, rest);
     default:
       console.error(usage + "\n" + optionsHint);
