@@ -1325,7 +1325,7 @@ impl<'a> Loop<'a> {
                     && (self.always.contains(&b) || !checked(&i.op) || also.contains(&root) || matches!(i.op, LOp::Opt(OOp::DvGet { .. })))
                     && !arrs.iter().any(|x| x.root == root)
                 {
-                    arrs.push(Arr { root, table: None, num: false, mark: false, frozen: false, ta: Ta::No });
+                    arrs.push(Arr { root, table: None, always: false, num: false, mark: false, frozen: false, ta: Ta::No });
                 }
             }
         }
@@ -1467,6 +1467,8 @@ fn integer_table(f: &LFunc, h: u32, a: LVal, defs: &FxHashMap<LVal, &LOp>) -> Op
 struct Arr {
     table: Option<Vec<i32>>,
     root: Root,
+    /// An element access in an always-executed block may omit its bounds check.
+    always: bool,
     /// read as numbers: the entry checks that every element is one
     num: bool,
     /// booleans / undefined / null are stored: the entry marks it (tsn2_arr_mark_nn), the copy just stores
@@ -1986,19 +1988,15 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
     let arr_of = |arrs: &[Arr], v: LVal| l.root(v).and_then(|r| arrs.iter().position(|a| a.root == r));
     for &b in &l.set {
         for i in &f.blocks[b as usize].insts {
-            if stored(&i.op).is_none()
-                && let Some((a, _)) = access(&i.op)
-                && matches!(i.op, LOp::Opt(OOp::ArrGetIN(..) | OOp::ArrGetDN(..)))
-                && let Some(k) = arr_of(&arrs, a)
-            {
-                arrs[k].num = true;
-            }
-            if let Some(x) = stored(&i.op)
-                && let Some((a, _)) = access(&i.op)
-                && let Some(k) = arr_of(&arrs, a)
-            {
-                arrs[k].mark |= l.always.contains(&b) && l.is_imm(x);
+            let Some((a, _)) = access(&i.op) else { continue };
+            let Some(k) = arr_of(&arrs, a) else { continue };
+            let always = l.always.contains(&b);
+            arrs[k].always |= always;
+            if let Some(x) = stored(&i.op) {
+                arrs[k].mark |= always && l.is_imm(x);
                 arrs[k].frozen |= matches!(i.op, LOp::SetElemV(..));
+            } else if matches!(i.op, LOp::Opt(OOp::ArrGetIN(..) | OOp::ArrGetDN(..))) {
+                arrs[k].num = true;
             }
         }
     }
@@ -2258,7 +2256,17 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
             }
             Ta::Kind(ek) => {
                 let _ = writeln!(p.decls, "  uint8_t *P{g}_{k};");
+                // A skipped optional view need not reject the whole integer copy.
+                // With no hoisted length and no unchecked element access, a zero
+                // bound makes the first actual use resume at that instruction.
+                let optional = mode == CopyMode::Ints && matches!(ek, 7 | 8) && !a.always && len.is_empty() && blen.is_empty();
+                if optional {
+                    let _ = writeln!(o, "  if (tsn2_nullish({x})) {{ N{g}_{k} = 0; P{g}_{k} = NULL; }} else {{");
+                }
                 let _ = writeln!(o, "  if (__builtin_expect(!tsn2p_is_ta({x}, {ek}), 0)) goto {miss};\n  {{ {ta} }}");
+                if optional {
+                    let _ = writeln!(o, "  }}");
+                }
             }
             Ta::Dv => {
                 let _ = writeln!(p.decls, "  uint8_t *P{g}_{k};");
@@ -3270,6 +3278,8 @@ mod tests {
         let emit = |f: &LFunc| plan(f, &emit_gc::frame(f), &Strings::default(), &switch::Switches::new(f)).text;
         let code = emit(&f);
         let (entry, body) = code.split_once("f1i_1:;").unwrap();
+        assert!(entry.contains("if (tsn2_nullish(v2)) { N1i_1 = 0; P1i_1 = NULL; } else {"));
+        assert!(!entry.contains("tsn2_nullish(v0)"));
         assert!(entry.contains("!tsn2p_is_ta(v2, 7), 0)) goto p1g"));
         assert!(entry.contains("T_->len ? tsn2_ta_ptr(T_) : NULL"));
         assert!(body.contains("tsn2p_tast(P1i_1, J1i_3, 7,"));
