@@ -161,6 +161,13 @@ can occupy frame storage alongside its iterator. Audit reports this as
 This decision is made after the MIR scalar site count printed by
 `TSN_V2_STATS=1`. See [guarded lifetimes](../../tools/fv/guarded.md).
 
+For a local `new Set()` used only by built-in `has(key)` and `add(key)`
+calls whose `add` results are ignored, both backends can keep the first
+key in the frame. A second distinct key creates an ordinary table.
+Look for `LocalSet` with category `temp-guarded`. Set `TSN_V2_LOCAL_SET=0`
+to disable this optimization for comparison. See the [conditions and
+correctness argument](../../tools/fv/local_set.md).
+
 Only candidates considered by this pass have a decision. Other optimizations
 can already have removed a site. Inlined copies can have different outcomes.
 To compare fresh builds, set `TSN_V2_NO_TEMP=1` for one run and leave it
