@@ -42,6 +42,8 @@ fn unit_key(f: &mir::Func, p: &FuncPred, nothrow: &Nothrow, heat: u8) -> String 
     h.field(super::heat::unit_facts(f.id).as_bytes());
     // the regular expressions its module variables are predicted to hold (src/re_pred.rs)
     h.field(super::re_pred::unit_facts(f).as_bytes());
+    // A compiled literal also affects method lookup ordering (lir_mload).
+    h.field(&[std::env::var_os("TSN_V2_NO_REGEX_C").is_some() as u8]);
     h.field(format!("{:?}", super::regex_c::wide_mode()).as_bytes());
     h.hex()
 }
