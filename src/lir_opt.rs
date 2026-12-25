@@ -140,6 +140,8 @@ pub enum OOp {
     PrivSet(u32, LVal, LVal, LVal),
     /// method call `o.k(args)` (generic [[Call]]) through the prototype-chain IC `pic<site>` (tsn2p_callm): IPred::ProtoIC
     CallM(u32, LVal, u32, Vec<LVal>),
+    /// As CallM, but only the proven reader may see the frame-local source.
+    BorrowSet(u32, LVal, u32, DeclId, LVal, LVal),
     /// CallM whose method is probably the function `.3` (IPred::ProtoDirect): its direct entry is called with the arguments
     /// `.4` (one per parameter, in its signature's representations; its result boxed from `.6`) when the method loaded is it,
     /// else the method is called with the arguments `.5` (all of them, V)
@@ -2387,7 +2389,7 @@ fn ctyname(t: LTy) -> &'static str {
 /// Whether the operation may allocate on the GC heap (and so collect and move young blocks): direct calls, and the generic
 /// paths behind guards and array accesses (getters / setters run code, arrays grow).
 pub fn is_gc_point(op: &OOp) -> bool {
-    matches!(op, OOp::MethodChkN(..) | OOp::IterHere(..) | OOp::IterHereKV(..) | OOp::Cat(_) | OOp::CatPart(..) | OOp::TaGet(..) | OOp::TaSet(..) | OOp::DvGet { .. } | OOp::TyDebug(..) | OOp::TyChk(..) | OOp::PrivGet(..) | OOp::PrivSet(..) | OOp::LitTree(_) | OOp::CallMaybe { .. } | OOp::CallG { .. } | OOp::GetGuard(..) | OOp::SetGuard(..) | OOp::ArrGet(..) | OOp::ArrSet(..) | OOp::ArrGetD(..) | OOp::ArrGetShr(..) | OOp::ArrGetDN(..) | OOp::ArrGetIN(..) | OOp::ArrGetFN(..) | OOp::ArrSetD(..) | OOp::ArrGetV(..) | OOp::ArrSetV(..) | OOp::ArrIter { .. } | OOp::ArrPush(..) | OOp::ArrGetF(..) | OOp::ArrSetF(..) | OOp::ArrPushF(..) | OOp::NewArrF(_) | OOp::NewLit(..) | OOp::NewInst { .. } | OOp::InstGet { proven: false, .. } | OOp::InstSet { proven: false, .. } | OOp::InstDef { proven: false, .. } | OOp::InstDef { named: true, .. } | OOp::GetM(..) | OOp::LoadM(..) | OOp::CallM(..) | OOp::CallMD(..) | OOp::CallMF(..) | OOp::CallMDF(..) | OOp::CallNative(..) | OOp::CallNativeS(..) | OOp::StartsWithCat(..) | OOp::StartsWithCatM(..) | OOp::CallNativeSM(..) | OOp::StrFn(..) | OOp::Call { .. } | OOp::StrCharCode(..))
+    matches!(op, OOp::MethodChkN(..) | OOp::IterHere(..) | OOp::IterHereKV(..) | OOp::Cat(_) | OOp::CatPart(..) | OOp::TaGet(..) | OOp::TaSet(..) | OOp::DvGet { .. } | OOp::TyDebug(..) | OOp::TyChk(..) | OOp::PrivGet(..) | OOp::PrivSet(..) | OOp::LitTree(_) | OOp::CallMaybe { .. } | OOp::CallG { .. } | OOp::GetGuard(..) | OOp::SetGuard(..) | OOp::ArrGet(..) | OOp::ArrSet(..) | OOp::ArrGetD(..) | OOp::ArrGetShr(..) | OOp::ArrGetDN(..) | OOp::ArrGetIN(..) | OOp::ArrGetFN(..) | OOp::ArrSetD(..) | OOp::ArrGetV(..) | OOp::ArrSetV(..) | OOp::ArrIter { .. } | OOp::ArrPush(..) | OOp::ArrGetF(..) | OOp::ArrSetF(..) | OOp::ArrPushF(..) | OOp::NewArrF(_) | OOp::NewLit(..) | OOp::NewInst { .. } | OOp::InstGet { proven: false, .. } | OOp::InstSet { proven: false, .. } | OOp::InstDef { proven: false, .. } | OOp::InstDef { named: true, .. } | OOp::GetM(..) | OOp::LoadM(..) | OOp::CallM(..) | OOp::BorrowSet(..) | OOp::CallMD(..) | OOp::CallMF(..) | OOp::CallMDF(..) | OOp::CallNative(..) | OOp::CallNativeS(..) | OOp::StartsWithCat(..) | OOp::StartsWithCatM(..) | OOp::CallNativeSM(..) | OOp::StrFn(..) | OOp::Call { .. } | OOp::StrCharCode(..))
 }
 
 /// The LIR values the operation reads (locals are not LIR values: emit_gc keeps tagged locals in the frame).
@@ -2417,6 +2419,7 @@ pub fn operands(op: &OOp) -> Vec<LVal> {
         OOp::ConstI32(_) | OOp::Trap(..) | OOp::LitTree(_) => vec![],
         OOp::StrFn(_, _, o, args) => std::iter::once(*o).chain(args.iter().map(|a| a.1)).collect(),
         OOp::TyDebug(v, _) | OOp::TyChk(_, v, _) => vec![*v],
+        OOp::BorrowSet(_, o, _, _, a, b) => vec![*o, *a, *b],
         OOp::CallM(_, o, _, args) | OOp::CallNative(_, o, args) | OOp::CallNativeS(_, _, o, _, args) => std::iter::once(*o).chain(args.iter().copied()).collect(),
         OOp::CallNativeSM(_, m, o, _, args) => [*m, *o].into_iter().chain(args.iter().copied()).collect(),
         OOp::CallMF(f, o, _, args) => [*f, *o].into_iter().chain(args.iter().copied()).collect(),
@@ -2746,6 +2749,12 @@ pub fn emit(op: &OOp, val: &dyn Fn(LVal) -> String, local: &dyn Fn(u32) -> Strin
             let a = if args.is_empty() { "0, NULL".to_string() } else { format!("{}, (const TsnV[]){{{}}}", args.len(), args.iter().map(|&x| val(x)).collect::<Vec<_>>().join(", ")) };
             format!("tsn2p_callm({}, {}, &pic{}, {a})", val(*o), kname(*k), site(*n))
         }
+        OOp::BorrowSet(n, o, k, d, a, b) => {
+            let (o, k, n, entry, a, b) = (val(*o), kname(*k), site(*n), super::emit_c::ename(*d), val(*a), val(*b));
+            // Resolve once, even for accessors. On miss materialize before
+            // calling arbitrary code. An exception skips both copy and call.
+            format!("({{ TsnV o_ = {o}, f_ = tsn2p_getmp(o_, {k}, &pic{n}), r_ = TSN2_UNDEF; if (!tsn2_pend) {{ TsnV a_ = {a}; if (!tsn2p_isfnc(f_, {entry})) {{ TsnArr2 *p_ = (TsnArr2 *)tsn2_o(a_); a_ = tsn2_arr_slice_new(p_, 0, p_->len); }} r_ = tsn2p_callmf(f_, o_, {k}, 2, (const TsnV[]){{a_, {b}}}); }} r_; }})")
+        }
         OOp::CallMD(n, o, k, d, args, va, ret) => {
             let all: Vec<String> = va.iter().map(|&x| val(x)).collect();
             let a = if all.is_empty() { "0, NULL".to_string() } else { format!("{}, (const TsnV[]){{{}}}", all.len(), all.join(", ")) };
@@ -2941,7 +2950,7 @@ pub(super) fn hge(d: DeclId) -> String {
 /// the declarations a function's optimized operations need before its text; own(n): site n's cache is a variable of its own
 pub fn decls<'a>(ops: impl Iterator<Item = &'a OOp>, site: &dyn Fn(u32) -> String, own: &dyn Fn(u32) -> bool) -> String {
     let ops: Vec<&OOp> = ops.collect();
-    let pics: String = ops.iter().filter_map(|o| if let OOp::PrivGet(n, ..) | OOp::PrivSet(n, ..) | OOp::GetM(n, ..) | OOp::LoadM(n, ..) | OOp::CallM(n, ..) | OOp::CallMD(n, ..) | OOp::CallNativeS(n, ..) | OOp::StartsWithCat(Some((n, _)), ..) | OOp::DvGet { site: n, .. } = o && own(*n) { Some(format!("static TsnPIC2 *pic{} TSN2_ICSEC;\n", site(*n))) } else { None }).collect();
+    let pics: String = ops.iter().filter_map(|o| if let OOp::PrivGet(n, ..) | OOp::PrivSet(n, ..) | OOp::GetM(n, ..) | OOp::LoadM(n, ..) | OOp::CallM(n, ..) | OOp::BorrowSet(n, ..) | OOp::CallMD(n, ..) | OOp::CallNativeS(n, ..) | OOp::StartsWithCat(Some((n, _)), ..) | OOp::DvGet { site: n, .. } = o && own(*n) { Some(format!("static TsnPIC2 *pic{} TSN2_ICSEC;\n", site(*n))) } else { None }).collect();
     let mut ds: Vec<DeclId> = ops
         .iter()
         .filter_map(|o| match o {

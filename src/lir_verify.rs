@@ -444,6 +444,10 @@ impl Ck<'_> {
                 self.a.calls.push((*c, ts, *ret));
                 res(self, "CallMDF", V)
             }
+            OOp::BorrowSet(_, o, _, _, a, b) => {
+                self.all("BorrowSet", &[*o, *a, *b], V);
+                res(self, "BorrowSet", V)
+            }
             OOp::CallM(_, o, _, args) => {
                 self.want("CallM object", *o, V);
                 self.all("CallM argument", args, V);

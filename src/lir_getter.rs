@@ -21,13 +21,13 @@ fn getter(f: &Func) -> bool {
         && matches!(i.op, Op::EnvVal(0)) && matches!(b.term, Term::Return(x) if x == i.dst)
 }
 
-fn plain(f: &Func, p: &FuncPred) -> bool {
+pub(super) fn plain(f: &Func, p: &FuncPred) -> bool {
     f.gk == GenKind::None && !f.is_init && !p.dead_fn && !p.check
         && p.hint.is_none() && p.rcon.is_none() && p.ctr_generic.is_none()
         && !p.contract.as_ref().is_some_and(|c| c.on_fail == crate::predict::contract::OnFail::Generic)
 }
 
-fn counts(f: &LFunc) -> Vec<usize> {
+pub(super) fn counts(f: &LFunc) -> Vec<usize> {
     let mut uses = vec![0; f.tys.len()];
     for v in crate::emit_c::reads(f) {
         uses[v as usize] += 1;

@@ -72,6 +72,8 @@ fn lty_of(c: u8) -> Option<LTy> {
 
 #[path = "lir_getter.rs"]
 mod getter;
+#[path = "lir_borrow.rs"]
+mod borrow;
 type Nothrow = rustc_hash::FxHashSet<hir::DeclId>;
 
 /// The direct callees of `f` the throws summary proved not to throw (sorted).
@@ -299,6 +301,7 @@ fn lower_fn(f: &mir::Func, p: &FuncPred, nothrow: &Nothrow, heat: u8) -> (lir::L
     }
     super::lir_sink::run(&mut l);
     getter::run(&mut l, p);
+    borrow::run(&mut l, &strs, p);
     // Math.floor / ceil / trunc / round outside loops (predict.rs made them calls of the runtime's functions): inline where
     // the function's heat says so (predict_pspec.rs mathinl)
     // (`small`: a function a loop may run whose body is short — colord's `round(number, digits)` helper, called from
@@ -470,6 +473,7 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
     }
     let cells = super::mir_cells::Stores::new(&funcs);
     funcs.par_iter_mut().for_each(|f| super::mir_cells::run(f, &cells));
+    borrow::check_annotations(mods, &funcs);
     // TSN_V2_OPT=assume (src/assume.rs): the assumption points
     super::assume::insert(&mut funcs);
     // opt seal: the program's patches of built-ins in plain sight (src/predict_seal.rs), for the solve and main
@@ -668,6 +672,9 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
     if enabled && !forge && !std::env::var("TSN_V2_STACK_GETTER").is_ok_and(|v| v == "0") {
         getter::plan(&funcs, &mut preds, &nothrow);
     }
+    if enabled && !forge && !std::env::var("TSN_V2_BORROW").is_ok_and(|v| v == "0") {
+        borrow::plan(&funcs, &mut preds, &nothrow);
+    }
     Ok(PreparedMir { funcs, module_vars, owner, preds, nothrow, repeated, loop_callees, inlined, layout, resolved })
 }
 
@@ -721,7 +728,7 @@ pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Op
     );
     if report_temps {
         for (f, af) in funcs.iter().zip(&out) {
-            if !preds.funcs.get(&f.id).is_some_and(|p| p.iter_literals || !p.getters.is_empty()) { continue; }
+            if !preds.funcs.get(&f.id).is_some_and(|p| p.iter_literals || !p.getters.is_empty() || !p.borrows.is_empty() || p.borrow_set.is_some()) { continue; }
             for (b, depth) in af.lir.blocks.iter().zip(super::audit::lir_loop_depth(&af.lir)) {
                 for i in &b.insts {
                     if matches!(i.op, lir::LOp::Opt(super::lir_opt::OOp::GetterStk(..))) {
@@ -733,7 +740,8 @@ pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Op
                         // The MIR pass rejected this use for scalar slots. Report only
                         // the final storage decision, once per copy at this location.
                         let notes = temps.entry(f.id).or_default();
-                        let result = Note { site: i.src, at: i.src, depth, kind: Kind::IterArray, reason: None };
+                        let kind = borrow::kind(&af.lir, i.dst);
+                        let result = Note { site: i.src, at: i.src, depth, kind, reason: None };
                         let old = notes.iter_mut()
                             .filter(|n| n.site == i.src && n.kind == Kind::Array && n.reason.is_some())
                             .min_by_key(|n| n.depth.abs_diff(depth));

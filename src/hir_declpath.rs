@@ -22,6 +22,8 @@ pub struct DeclPath {
     /// primitive annotation or the parameter is optional / has a default / is a rest parameter (the declared-kind clones,
     /// predict.rs `pspec`); the annotation is not trusted: the clone's entry checks it
     pub ptys: Vec<u8>,
+    /// Optional source-level checks. Never used to infer representations.
+    pub borrow_checks: Vec<String>,
 }
 
 /// the primitive kinds an annotation names (P_* bits), when it names only primitives
@@ -133,8 +135,63 @@ pub fn paths(nodes: &[(DeclId, P<Node>)], text: &str) -> Vec<DeclPath> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let start = crate::diag::skip_trivia(text, f.unwrap_or(n).pos().source_offset().unwrap_or(0) as usize);
-            DeclPath { id, path: if class { format!("{p}.constructor") } else { p }, line: line(start), start: start as u32, params, ptys }
+            let pos = f.unwrap_or(n).pos().source_offset().unwrap_or(0) as usize;
+            let start = crate::diag::skip_trivia(text, pos);
+            let mut borrow_checks = borrow_tags(text.get(pos..start).unwrap_or_default());
+            // A single arrow/function variable often has the comment before
+            // the 'const' rather than before the initializer.
+            if borrow_checks.is_empty() && matches!(n.kind(), Kind::ArrowFunction | Kind::FunctionExpression)
+                && let Some(v) = n.parent().filter(|v| v.kind() == Kind::VariableDeclaration)
+                && let Some(list) = v.parent().filter(|l| l.kind() == Kind::VariableDeclarationList)
+                && list.as_variable_declaration_list().declarations.nodes().len() == 1
+                && let Some(st) = list.parent().filter(|s| s.kind() == Kind::VariableStatement)
+            {
+                let pos = st.pos().source_offset().unwrap_or(0) as usize;
+                borrow_checks = borrow_tags(text.get(pos..crate::diag::skip_trivia(text, pos)).unwrap_or_default());
+            }
+            DeclPath { id, path: if class { format!("{p}.constructor") } else { p }, line: line(start), start: start as u32, params, ptys, borrow_checks }
         })
         .collect()
+}
+
+// Only a JSDoc block immediately preceding the declaration. Require the
+// tag at the start of its own line so prose/code examples do not opt in.
+fn borrow_tags(trivia: &str) -> Vec<String> {
+    if !trivia.contains("@tsnBorrow") { return vec![]; }
+    let mut t = trivia.trim();
+    let body = loop {
+        if let Some(s) = t.strip_prefix("//") {
+            t = s.split_once('\n').map_or("", |(_, after)| after.trim());
+        } else if let Some(s) = t.strip_prefix("/*") && let Some((doc, after)) = s.split_once("*/") {
+            t = after.trim();
+            if t.is_empty() {
+                let Some(body) = doc.strip_prefix('*') else { return vec![] };
+                break body;
+            }
+        } else { return vec![]; }
+    };
+    let mut fenced = false;
+    body.lines().filter_map(|line| {
+        let line = line.trim().trim_start_matches('*').trim();
+        if line.starts_with("```") { fenced = !fenced; return None; }
+        if fenced { return None; }
+        let mut words = line.split_whitespace();
+        if words.next() != Some("@tsnBorrow") { return None; }
+        Some(words.next().unwrap_or("").to_string())
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_attached_borrow_tags() {
+        assert_eq!(borrow_tags("/** @tsnBorrow a */ "), ["a"]);
+        assert_eq!(borrow_tags("/**\n * @tsnBorrow xs\n * @tsnBorrow ys\n */"), ["xs", "ys"]);
+        for comment in ["// /** @tsnBorrow a */", "/**\n * ```ts\n * @tsnBorrow a\n * ```\n */",
+                        "// @tsnBorrow a", "/* @tsnBorrow b */", "/** @tsnBorrow b */ /* skip */",
+                        "/** example @tsnBorrow a */", "/** @tsnBorrowExtra b */"] {
+            assert!(borrow_tags(comment).is_empty());
+        }
+    }
 }

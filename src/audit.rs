@@ -866,6 +866,14 @@ pub fn analyze(mods: &[hir::Module], lir: &AuditLir, project_root: &str, opts: &
                         ("temp-elided", format!("Moved {object} into the C frame of `{}`", f.name),
                         "A synchronous direct callee only invokes this getter. Its captured value is unchanged.",
                         "No source change needed."),
+                    None if note.kind == crate::mir_temps::Kind::BorrowArray =>
+                        ("temp-elided", format!("Moved {object} into the C frame of `{}`", f.name),
+                        "Every direct reader is synchronous and only accesses the length or dense elements.",
+                        "No source change needed."),
+                    None if note.kind == crate::mir_temps::Kind::GuardedArray =>
+                        ("temp-guarded", format!("Borrowed {object} conditionally in `{}`", f.name),
+                        "Only the checked reader borrows this array. Other methods receive a fresh heap copy.",
+                        "No source change needed."),
                     None if note.kind == crate::mir_temps::Kind::IterArray =>
                         ("temp-elided", format!("Moved {object} into the C frame of `{}`", f.name),
                         "Only a frame-local iterator reads this array. This optimization applies to the C backend.",
