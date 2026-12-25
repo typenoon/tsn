@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 /// the inline-cache site of `op`
 fn site_of(op: &LOp) -> Option<u32> {
     match op {
-        LOp::Opt(OOp::PrivGet(n, ..) | OOp::PrivSet(n, ..) | OOp::GetM(n, ..) | OOp::LoadM(n, ..) | OOp::CallM(n, ..) | OOp::CallMD(n, ..) | OOp::CallNativeS(n, ..) | OOp::DvGet { site: n, .. }) => Some(*n),
+        LOp::Opt(OOp::PrivGet(n, ..) | OOp::PrivSet(n, ..) | OOp::GetM(n, ..) | OOp::LoadM(n, ..) | OOp::CallM(n, ..) | OOp::CallMD(n, ..) | OOp::CallNativeS(n, ..) | OOp::StartsWithCat(Some((n, _)), ..) | OOp::DvGet { site: n, .. }) => Some(*n),
         _ => None,
     }
 }

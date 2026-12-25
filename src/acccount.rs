@@ -232,6 +232,9 @@ pub fn count(f: &LFunc, strs: &Strings, bi: usize, j: usize, i: &LInst, v: &dyn 
             OOp::CallNative(n, ..) => ("native", n.to_string(), hit()),
             // (a string receiver takes the native: a hit; anything else the IC call)
             OOp::CallNativeS(n, f, o, k, _) => ("strmaybe", ks(*k), format!("({}({}) ? (void){} : (void){})", super::lir_opt::native_test(f), v(*o), hit(), pic(*n, o, *k, true))),
+            OOp::StartsWithCat(Some((n, k)), o, _) => ("strmaybe", ks(*k), format!("(tsn2_isstr({}) ? (void){} : (void){})", v(*o), hit(), pic(*n, o, *k, true))),
+            OOp::StartsWithCatM(_, _, k, _) => ("native", ks(*k), hit()),
+            OOp::StartsWithCat(None, ..) => ("native", "tsn2p_startswith".into(), hit()),
             OOp::StrFn(n, ..) => ("native", n.to_string(), hit()),
             OOp::StrCharCode(..) => ("native", "charCodeAt".into(), hit()),
             OOp::ArrPush(..) | OOp::ArrPushF(..) => ("native", "push".into(), hit()),

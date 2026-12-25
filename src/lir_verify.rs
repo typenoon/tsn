@@ -404,6 +404,16 @@ impl Ck<'_> {
                 self.all("CallNative argument", args, V);
                 res(self, "CallNative", V)
             }
+            OOp::StartsWithCatM(m, o, _, parts) => {
+                self.all("StartsWithCatM", &[*m, *o], V);
+                self.all("StartsWithCatM part", parts, V);
+                res(self, "StartsWithCatM", V)
+            }
+            OOp::StartsWithCat(site, o, parts) => {
+                self.want("StartsWithCat receiver", *o, V);
+                self.all("StartsWithCat part", parts, V);
+                res(self, "StartsWithCat", if site.is_some() { V } else { Bool })
+            }
             OOp::CallNativeS(_, _, o, _, args) => {
                 self.want("CallNativeS receiver", *o, V);
                 self.all("CallNativeS argument", args, V);

@@ -179,3 +179,107 @@ pub fn run(f: &mut LFunc, strs: &Strings) {
         }
     }
 }
+
+pub(crate) fn prefix_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TSN_V2_NO_PREFIX").is_none())
+}
+
+/// A concatenation observed only by startsWith at position zero. Require a pinned
+/// native, a single use (including exception arguments), and no intervening
+/// instruction or exception check. CatPart conversions keep their original
+/// positions. The fused operation retains the call's site and exception edge.
+pub(crate) fn prefixes(f: &mut LFunc) {
+    fn pair(cat: &LInst, call: &LInst) -> Option<OOp> {
+        let LOp::Opt(OOp::Cat(parts)) = &cat.op else { return None };
+        let &[x, y] = parts.as_slice() else { return None };
+        if !matches!(cat.exc, LExc::None) {
+            return None;
+        }
+        let (site, o) = match &call.op {
+            LOp::Opt(OOp::CallNativeSM("tsn2_strp_startswith", m, o, k, a)) if a.as_slice() == [cat.dst] => {
+                return Some(OOp::StartsWithCatM(*m, *o, *k, [x, y]));
+            }
+            LOp::Opt(OOp::CallNativeS(n, "tsn2_strp_startswith", o, k, a)) if a.as_slice() == [cat.dst] => (Some((*n, *k)), *o),
+            LOp::Opt(OOp::StrFn("tsn2p_startswith", LTy::Bool, o, a)) if a.as_slice() == [(LTy::V, cat.dst)] => (None, *o),
+            _ => return None,
+        };
+        Some(OOp::StartsWithCat(site, o, [x, y]))
+    }
+
+    let mut uses = None;
+    for k in 0..f.blocks.len() {
+        if !f.blocks[k].insts.windows(2).any(|w| pair(&w[0], &w[1]).is_some()) {
+            continue;
+        }
+        let count = uses.get_or_insert_with(|| {
+            let mut n = vec![0usize; f.tys.len()];
+            for v in super::emit_c::reads(f) {
+                n[v as usize] += 1;
+            }
+            n
+        });
+        let insts = &mut f.blocks[k].insts;
+        let mut out: Vec<LInst> = Vec::with_capacity(insts.len());
+        for mut i in std::mem::take(insts) {
+            if let Some(cat) = out.last()
+                && count[cat.dst as usize] == 1
+                && let Some(op) = pair(cat, &i)
+            {
+                out.pop();
+                i.op = LOp::Opt(op);
+            }
+            out.push(i);
+        }
+        *insts = out;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::{DeclId, FnKind, GenKind};
+    use crate::lir::{LBlock, LTerm};
+
+    #[test]
+    fn only_a_single_use_without_an_intervening_exception_check_fuses() {
+        let inst = |dst, op| LInst { dst, op: LOp::Opt(op), exc: LExc::None, src: 10 + dst };
+        let mut f = LFunc {
+            nsites: 1, ncaptures: 0, id: DeclId(7), name: String::new(), nparams: 3, tys: vec![LTy::V; 5],
+            is_init: false, once: false, loop_callee: false, kind: FnKind::Normal, rest: false, rest_local: false,
+            inst_hint: 0, length: 3, ptys: vec![LTy::V; 3], rty: LTy::V, locals: vec![], shapes: vec![], mods: vec![],
+            hint: None, rcon: None, gk: GenKind::None, locs: vec![],
+            blocks: vec![LBlock { params: vec![0, 1, 2], insts: vec![
+                inst(3, OOp::Cat(vec![1, 2])),
+                inst(4, OOp::CallNativeS(0, "tsn2_strp_startswith", 0, 1, vec![3])),
+            ], term: LTerm::Return(4) }],
+        };
+        let kept = |mut f: LFunc| {
+            prefixes(&mut f);
+            assert!(matches!(f.blocks[0].insts[0].op, LOp::Opt(OOp::Cat(_))));
+        };
+        f.blocks[0].insts[0].exc = LExc::Ret;
+        kept(f.clone());
+        f.blocks[0].insts[0].exc = LExc::None;
+        f.blocks[0].insts[1].exc = LExc::To(0, vec![0, 1, 3]);
+        kept(f.clone());
+        f.blocks[0].insts[1].exc = LExc::Ret;
+        f.blocks[0].term = LTerm::Return(3);
+        kept(f.clone());
+        f.blocks[0].term = LTerm::Return(4);
+        for op in [
+            OOp::CallNativeS(0, "tsn2_strp_endswith", 0, 1, vec![3]),
+            OOp::CallNativeS(0, "tsn2_strp_startswith", 0, 1, vec![3, 1]),
+            OOp::CallM(0, 0, 1, vec![3]),
+        ] {
+            let mut other = f.clone();
+            other.blocks[0].insts[1].op = LOp::Opt(op);
+            kept(other);
+        }
+        prefixes(&mut f);
+        let [call] = f.blocks[0].insts.as_slice() else { panic!("expected fusion") };
+        assert!(matches!(call.op, LOp::Opt(OOp::StartsWithCat(Some((0, 1)), 0, [1, 2]))));
+        assert!(matches!(call.exc, LExc::Ret));
+        assert_eq!((call.dst, call.src), (4, 14));
+    }
+}

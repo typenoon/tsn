@@ -181,6 +181,11 @@ pub enum OOp {
     CallNative(&'static str, LVal, Vec<LVal>),
     /// IPred::StrMaybe / DateMaybe: `o.k(args)` as the native `.1` when o is a string / a plain Date, else as CallM through IC `pic<.0>`
     CallNativeS(u32, &'static str, LVal, u32, Vec<LVal>),
+    /// startsWith(x + y). A (site, key) keeps CallNativeS dispatch and a boxed
+    /// result. None is the typed StrFn on a proven string, returning Bool.
+    StartsWithCat(Option<(u32, u32)>, LVal, [LVal; 2]),
+    /// CallNativeSM with a two-part prefix, preserving the method loaded before the arguments.
+    StartsWithCatM(LVal, LVal, u32, [LVal; 2]),
     /// the same, the method loaded before the arguments by a LoadM with LoadMK::Test (`.1`): TSN2_HOLE when the receiver
     /// passed the class test there (the native `.0`), else the method to call (`.2` the receiver, `.3` the key)
     CallNativeSM(&'static str, LVal, LVal, u32, Vec<LVal>),
@@ -2378,7 +2383,7 @@ fn ctyname(t: LTy) -> &'static str {
 /// Whether the operation may allocate on the GC heap (and so collect and move young blocks): direct calls, and the generic
 /// paths behind guards and array accesses (getters / setters run code, arrays grow).
 pub fn is_gc_point(op: &OOp) -> bool {
-    matches!(op, OOp::MethodChkN(..) | OOp::IterHere(..) | OOp::IterHereKV(..) | OOp::Cat(_) | OOp::CatPart(..) | OOp::TaGet(..) | OOp::TaSet(..) | OOp::DvGet { .. } | OOp::TyDebug(..) | OOp::TyChk(..) | OOp::PrivGet(..) | OOp::PrivSet(..) | OOp::LitTree(_) | OOp::CallMaybe { .. } | OOp::CallG { .. } | OOp::GetGuard(..) | OOp::SetGuard(..) | OOp::ArrGet(..) | OOp::ArrSet(..) | OOp::ArrGetD(..) | OOp::ArrGetShr(..) | OOp::ArrGetDN(..) | OOp::ArrGetIN(..) | OOp::ArrGetFN(..) | OOp::ArrSetD(..) | OOp::ArrGetV(..) | OOp::ArrSetV(..) | OOp::ArrIter { .. } | OOp::ArrPush(..) | OOp::ArrGetF(..) | OOp::ArrSetF(..) | OOp::ArrPushF(..) | OOp::NewArrF(_) | OOp::NewLit(..) | OOp::NewInst { .. } | OOp::InstGet { proven: false, .. } | OOp::InstSet { proven: false, .. } | OOp::InstDef { proven: false, .. } | OOp::InstDef { named: true, .. } | OOp::GetM(..) | OOp::LoadM(..) | OOp::CallM(..) | OOp::CallMD(..) | OOp::CallMF(..) | OOp::CallMDF(..) | OOp::CallNative(..) | OOp::CallNativeS(..) | OOp::CallNativeSM(..) | OOp::StrFn(..) | OOp::Call { .. } | OOp::StrCharCode(..))
+    matches!(op, OOp::MethodChkN(..) | OOp::IterHere(..) | OOp::IterHereKV(..) | OOp::Cat(_) | OOp::CatPart(..) | OOp::TaGet(..) | OOp::TaSet(..) | OOp::DvGet { .. } | OOp::TyDebug(..) | OOp::TyChk(..) | OOp::PrivGet(..) | OOp::PrivSet(..) | OOp::LitTree(_) | OOp::CallMaybe { .. } | OOp::CallG { .. } | OOp::GetGuard(..) | OOp::SetGuard(..) | OOp::ArrGet(..) | OOp::ArrSet(..) | OOp::ArrGetD(..) | OOp::ArrGetShr(..) | OOp::ArrGetDN(..) | OOp::ArrGetIN(..) | OOp::ArrGetFN(..) | OOp::ArrSetD(..) | OOp::ArrGetV(..) | OOp::ArrSetV(..) | OOp::ArrIter { .. } | OOp::ArrPush(..) | OOp::ArrGetF(..) | OOp::ArrSetF(..) | OOp::ArrPushF(..) | OOp::NewArrF(_) | OOp::NewLit(..) | OOp::NewInst { .. } | OOp::InstGet { proven: false, .. } | OOp::InstSet { proven: false, .. } | OOp::InstDef { proven: false, .. } | OOp::InstDef { named: true, .. } | OOp::GetM(..) | OOp::LoadM(..) | OOp::CallM(..) | OOp::CallMD(..) | OOp::CallMF(..) | OOp::CallMDF(..) | OOp::CallNative(..) | OOp::CallNativeS(..) | OOp::StartsWithCat(..) | OOp::StartsWithCatM(..) | OOp::CallNativeSM(..) | OOp::StrFn(..) | OOp::Call { .. } | OOp::StrCharCode(..))
 }
 
 /// The LIR values the operation reads (locals are not LIR values: emit_gc keeps tagged locals in the frame).
@@ -2401,6 +2406,8 @@ pub fn operands(op: &OOp) -> Vec<LVal> {
         OOp::StrictEqNum(_, v, x) => vec![*v, *x],
         OOp::TypeofIs(_, _, v) | OOp::IterHere(_, _, v) | OOp::IterHereKV(_, v, _) | OOp::CatPart(_, v) => vec![*v],
         OOp::Cat(vs) => vs.clone(),
+        OOp::StartsWithCatM(m, o, _, [x, y]) => vec![*m, *o, *x, *y],
+        OOp::StartsWithCat(_, o, [x, y]) => vec![*o, *x, *y],
         OOp::MethodChk(o, _, _) | OOp::MethodChkN(o, _, _) => vec![*o],
         OOp::ConstI32(_) | OOp::Trap(..) | OOp::LitTree(_) => vec![],
         OOp::StrFn(_, _, o, args) => std::iter::once(*o).chain(args.iter().map(|a| a.1)).collect(),
@@ -2653,6 +2660,9 @@ pub fn emit(op: &OOp, val: &dyn Fn(LVal) -> String, local: &dyn Fn(u32) -> Strin
         OOp::IterHereKV(n, v, k) => format!("({{ static TsnKVC2 kvc_ TSN2_ICSEC; tsn2_get_iterator_kv_at(&I_[{n}], KV_[{n}], {}, \"{k}\", &kvc_); }})", val(*v)),
         OOp::TypeofIs(eq, t, v) => format!("{}{t}({})", if *eq { "" } else { "!" }, val(*v)),
         OOp::StrictEqNum(eq, v, x) => format!("({}tsn2p_eqnum({}, {}))", if *eq { "" } else { "!" }, val(*v), val(*x)),
+        OOp::StartsWithCatM(m, o, k, [x, y]) => format!("tsn2p_startswith_cat2_loaded({}, {}, {}, {}, {})", val(*m), val(*o), kname(*k), val(*x), val(*y)),
+        OOp::StartsWithCat(Some((n, k)), o, [x, y]) => format!("tsn2p_startswith_cat2_maybe({}, {}, &pic{}, {}, {})", val(*o), kname(*k), site(*n), val(*x), val(*y)),
+        OOp::StartsWithCat(None, o, [x, y]) => format!("tsn2p_startswith_cat2(TSN2_PSTRN({}), {}, {})", val(*o), val(*x), val(*y)),
         OOp::StrFn(f, _, o, args) => {
             let d = STR_TYPED.iter().find(|r| r.1 == *f).unwrap().4;
             let mut a: Vec<String> = args.iter().map(|&(t, x)| if t == LTy::F64 && *f != "tsn2p_strelem" { format!("tsn2p_ti({})", val(x)) } else { val(x) }).collect();
@@ -2925,7 +2935,7 @@ pub(super) fn hge(d: DeclId) -> String {
 /// the declarations a function's optimized operations need before its text; own(n): site n's cache is a variable of its own
 pub fn decls<'a>(ops: impl Iterator<Item = &'a OOp>, site: &dyn Fn(u32) -> String, own: &dyn Fn(u32) -> bool) -> String {
     let ops: Vec<&OOp> = ops.collect();
-    let pics: String = ops.iter().filter_map(|o| if let OOp::PrivGet(n, ..) | OOp::PrivSet(n, ..) | OOp::GetM(n, ..) | OOp::LoadM(n, ..) | OOp::CallM(n, ..) | OOp::CallMD(n, ..) | OOp::CallNativeS(n, ..) | OOp::DvGet { site: n, .. } = o && own(*n) { Some(format!("static TsnPIC2 *pic{} TSN2_ICSEC;\n", site(*n))) } else { None }).collect();
+    let pics: String = ops.iter().filter_map(|o| if let OOp::PrivGet(n, ..) | OOp::PrivSet(n, ..) | OOp::GetM(n, ..) | OOp::LoadM(n, ..) | OOp::CallM(n, ..) | OOp::CallMD(n, ..) | OOp::CallNativeS(n, ..) | OOp::StartsWithCat(Some((n, _)), ..) | OOp::DvGet { site: n, .. } = o && own(*n) { Some(format!("static TsnPIC2 *pic{} TSN2_ICSEC;\n", site(*n))) } else { None }).collect();
     let mut ds: Vec<DeclId> = ops
         .iter()
         .filter_map(|o| match o {

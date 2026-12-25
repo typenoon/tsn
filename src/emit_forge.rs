@@ -2477,6 +2477,21 @@ impl<'a> Lower<'a> {
                 b.switch_to_block(join);
                 self.undef(b)
             }
+            OOp::StartsWithCatM(m, o, k, [x, y]) => {
+                let kp = self.key(b, *k);
+                let av = [self.v(*m)?, self.v(*o)?, kp, self.v(*x)?, self.v(*y)?];
+                self.rt(b, "tsn2p_startswith_cat2_loaded", "vvpvv", 'v', &av)?
+            }
+            OOp::StartsWithCat(site, o, [x, y]) => {
+                let (o, x, y) = (self.v(*o)?, self.v(*x)?, self.v(*y)?);
+                if let Some((n, k)) = site {
+                    let kp = self.key(b, *k);
+                    let pic = self.ic(b, "pic", *n);
+                    self.rt(b, "tsn2p_startswith_cat2_maybe", "vppvv", 'v', &[o, kp, pic, x, y])?
+                } else {
+                    self.rt(b, "tsn2p_startswith_cat2", "vvv", 'b', &[o, x, y])?
+                }
+            }
             // a String.prototype method of a proven string with typed arguments (rt/tsn2_strfn.h; lir_opt.rs STR_TYPED)
             OOp::StrFn(f, rty, o, args) => {
                 let row = super::super::lir_opt::STR_TYPED.iter().find(|r| r.1 == *f).ok_or("StrFn row")?;

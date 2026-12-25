@@ -55,6 +55,34 @@ TSN2_FN bool tsn2p_startswith(TsnV o, TsnV v, int64_t from) {
   TsnStr2 *n = tsn2_flat(tsn2p_needle(v)), *s = tsn2_s(o);
   return tsn2_str_match_at(s, n, tsn2p_clamp(from, s->len));
 }
+// lir_cat::prefixes. The two parts have already passed their template
+// conversions. Only compare flat strings here. The length bound keeps the
+// sum representable and below the concatenation limit even on a mismatch.
+TSN2_FN bool tsn2p_startswith_cat2(TsnV o, TsnV a, TsnV b) {
+  if (__builtin_expect(tsn2_isstr(a) && tsn2_isstr(b), 1)) {
+    TsnStr2 *s = tsn2_s(o), *x = tsn2_s(a), *y = tsn2_s(b);
+    if (x->len < TSN2_CAT_LONG && y->len < TSN2_CAT_LONG &&
+        s->kind != TSN2_SROPE && x->kind != TSN2_SROPE && y->kind != TSN2_SROPE) {
+      if (x->len + y->len > s->len) return false;
+      if (s->kind == TSN2_S1 && x->kind == TSN2_S1 && y->kind == TSN2_S1)
+        return !memcmp(s->b, x->b, x->len) && !memcmp(s->b + x->len, y->b, y->len);
+      return tsn2_str_match_at(s, x, 0) && tsn2_str_match_at(s, y, x->len);
+    }
+  }
+  return tsn2p_startswith(o, tsn2_cat2(a, b), 0);
+}
+// A non-string receiver can observe the concatenated argument and return
+// any value. Keep the original cache and call it with exactly one argument.
+TSN2_FN TsnV tsn2p_startswith_cat2_maybe(TsnV o, TsnStr2 *k, TsnPIC2 **cp, TsnV a, TsnV b) {
+  if (__builtin_expect(tsn2_isstr(o), 1)) return tsn2_bool(tsn2p_startswith_cat2(o, a, b));
+  TsnV needle = tsn2_cat2(a, b);
+  return tsn2p_callm(o, k, cp, 1, &needle);
+}
+TSN2_FN TsnV tsn2p_startswith_cat2_loaded(TsnV m, TsnV o, TsnStr2 *k, TsnV a, TsnV b) {
+  if (__builtin_expect(m == TSN2_HOLE, 1)) return tsn2_bool(tsn2p_startswith_cat2(o, a, b));
+  TsnV needle = tsn2_cat2(a, b);
+  return tsn2p_callmf(m, o, k, 1, &needle);
+}
 TSN2_FN bool tsn2p_endswith(TsnV o, TsnV v, int64_t end) {
   TsnStr2 *n = tsn2_flat(tsn2p_needle(v)), *s = tsn2_s(o);
   uint32_t e = tsn2p_clamp(end, s->len);

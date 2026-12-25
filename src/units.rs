@@ -34,7 +34,7 @@ fn cache_dir() -> Option<PathBuf> {
 /// Also the summary facts it read (which of its direct callees cannot throw).
 fn unit_key(f: &mir::Func, p: &FuncPred, nothrow: &Nothrow, heat: u8) -> String {
     let mut h = crate::driver::Fnv::new();
-    h.field(compiler_id().as_bytes()).field(b"unit/10").field(&[heat, super::lir_opt::init_run_on() as u8, super::lir_opt::lit_pick_on() as u8, super::lir_sink::level()]).field(format!("{f:?}").as_bytes()).field(p.fingerprint().as_bytes());
+    h.field(compiler_id().as_bytes()).field(b"unit/10").field(&[heat, super::lir_opt::init_run_on() as u8, super::lir_opt::lit_pick_on() as u8, super::lir_sink::level(), super::lir_cat::prefix_on() as u8]).field(format!("{f:?}").as_bytes()).field(p.fingerprint().as_bytes());
     // the switches of docs/REPORT-v2num.md (Math inline by heat, the dual o[i] / o.length forms)
     h.field(&[super::predict::pspec::mathinl(), super::predict::pspec::dual(), super::predict::pspec::dualk()]).field(&super::predict::pspec::mathinl_small().to_le_bytes());
     h.field(format!("{:?}", read_facts(f, nothrow)).as_bytes());
@@ -290,6 +290,9 @@ fn lower_fn(f: &mir::Func, p: &FuncPred, nothrow: &Nothrow, heat: u8) -> (lir::L
         super::lir_iter::local_arrays(&mut l);
     }
     super::lir_cat::run(&mut l, &strs);
+    if super::lir_cat::prefix_on() {
+        super::lir_cat::prefixes(&mut l);
+    }
     super::lir_sink::run(&mut l);
     // Math.floor / ceil / trunc / round outside loops (predict.rs made them calls of the runtime's functions): inline where
     // the function's heat says so (predict_pspec.rs mathinl)
