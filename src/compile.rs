@@ -649,7 +649,12 @@ pub fn build(c: &mut Checker, entry: P<SourceFile>, program: &Program, check: bo
     }
     if let (Some(path), Some(api)) = (header, api) {
         use std::io::Write;
-        std::fs::File::create_new(path).and_then(|mut f| f.write_all(api.header().as_bytes())).map_err(|e| format!("cannot write C header: {e}"))?;
+        std::fs::File::create_new(&path).and_then(|mut f| f.write_all(api.header().as_bytes())).map_err(|e| format!("cannot write C header: {e}"))?;
+        if std::env::var_os(crate::embed_rust::SWITCH).is_some_and(|x| x == "1") {
+            std::fs::File::create_new(path.with_extension("rs"))
+                .and_then(|mut f| f.write_all(crate::embed_rust::generate(&api).as_bytes()))
+                .map_err(|e| format!("cannot write Rust bindings: {e}"))?;
+        }
     }
     Ok(c)
 }

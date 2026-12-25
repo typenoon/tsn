@@ -22,7 +22,7 @@ fn starts_with(path: &Path, prefix: &[u8]) -> bool {
     File::open(path).and_then(|mut f| f.read_exact(&mut buf)).is_ok() && buf.as_slice() == prefix
 }
 
-// In particular, never silently replace a user's handwritten sibling .h.
+// Never silently replace a user's handwritten sibling .h or .rs.
 fn existing(path: &Path, prefix: &[u8], inputs: &[&Path]) -> Result<bool, String> {
     let m = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -60,9 +60,8 @@ fn host_flags(c: &Ctx, source: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-// Prepare both outputs beside their destinations. The child directory and
-// destination may be on different filesystems. Never run the linked probe.
-fn prepare(o: &Opts, c: &Ctx, source: &Path, header: &Path, stage: &Path) -> Result<Vec<String>, String> {
+// Prepare the archive beside its destination. Never run the linked probe.
+fn prepare(o: &Opts, c: &Ctx, source: &Path, stage: &Path) -> Result<Vec<String>, String> {
     let source = source.canonicalize().map_err(|e| format!("{}: {e}", source.display()))?;
     let obj = stage.join("tsn_embed.o");
     let archive = stage.join("lib.a");
@@ -71,7 +70,7 @@ fn prepare(o: &Opts, c: &Ctx, source: &Path, header: &Path, stage: &Path) -> Res
     compile.args(["-O2", "-g1", "-w"]);
     for f in &o.cc_flags {
         // A flag that changes the output, inputs or linkage would invalidate
-        // the one-object and paired-output guarantees.
+        // the one-object and matching-declarations guarantees.
         match f.as_str() {
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Og" | "-Oz" | "-g" | "-g0" | "-g1" | "-g2" | "-g3"
             | "-fno-omit-frame-pointer" | "-fPIC" | "-ffp-contract=off" | "-DTSN2_VERIFY" | "-DTSN2_VERIFY=1" => {}
@@ -90,7 +89,6 @@ fn prepare(o: &Opts, c: &Ctx, source: &Path, header: &Path, stage: &Path) -> Res
     if !starts_with(&archive, ARCHIVE) {
         return Err("--staticlib: archiver did not produce a native archive".into());
     }
-    fs::copy(header, stage.join("api.h")).map_err(|e| format!("--staticlib: copying header: {e}"))?;
     let probe = stage.join("host.c");
     fs::write(&probe, PROBE).map_err(|e| format!("--staticlib: writing host probe: {e}"))?;
     let flags = host_flags(c, &source)?;
@@ -105,12 +103,52 @@ fn prepare(o: &Opts, c: &Ctx, source: &Path, header: &Path, stage: &Path) -> Res
     Ok(flags)
 }
 
+struct Declaration {
+    source: PathBuf,
+    destination: PathBuf,
+    staged: &'static str,
+    marker: &'static [u8],
+}
+
+impl Declaration {
+    fn backup(&self, stage: &Path) -> PathBuf {
+        stage.join(format!("previous-{}", self.staged))
+    }
+}
+
+// Publish under the directory lock, archive last. Renames cannot be atomic
+// as a group. Keep all old declarations until the last rename succeeds.
+fn publish(stage: &Path, archive: &Path, declarations: &[Declaration], saved: &[bool], keep: &mut bool) -> Result<(), String> {
+    for (d, &exists) in declarations.iter().zip(saved) {
+        if exists {
+            fs::hard_link(&d.destination, d.backup(stage))
+                .map_err(|e| format!("--staticlib: cannot back up {}: {e}", d.destination.display()))?;
+        }
+    }
+    let outputs = declarations.iter().map(|d| (d.staged, d.destination.as_path()))
+        .chain(std::iter::once(("lib.a", archive)));
+    for (i, (name, destination)) in outputs.enumerate() {
+        if let Err(e) = fs::rename(stage.join(name), destination) {
+            let mut message = format!("{}: {e}", destination.display());
+            for (d, &exists) in declarations[..i].iter().zip(saved).rev() {
+                let undo = if exists { fs::rename(d.backup(stage), &d.destination) } else { fs::remove_file(&d.destination) };
+                if let Err(err) = undo {
+                    *keep = true;
+                    message.push_str(&format!(", cannot restore {}: {err}", d.destination.display()));
+                }
+            }
+            if *keep {
+                message.push_str(&format!(", files retained in {}", stage.display()));
+            }
+            return Err(message);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build(o: &Opts, c: &Ctx, source: &Path, header: &Path, libs: &[String], deps: &[PathBuf]) -> Result<(), String> {
     if let Some(lib) = libs.iter().find(|l| !matches!(l.as_str(), "http" | "zlib" | "ossl" | "wasm" | "relegacy" | "stacks-full")) {
         return Err(format!("--staticlib: the {lib} link set needs an external native archive, which this mode does not bundle"));
-    }
-    if !starts_with(header, HEADER) {
-        return Err("--staticlib: missing or invalid generated C header".into());
     }
     let out = Path::new(o.out.as_deref().ok_or("--staticlib needs -o <library.a>")?);
     if out.extension().is_none_or(|x| x != "a") || !out.as_os_str().as_encoded_bytes().ends_with(b".a") {
@@ -119,17 +157,35 @@ pub(super) fn build(o: &Opts, c: &Ctx, source: &Path, header: &Path, libs: &[Str
     let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let parent = parent.canonicalize().map_err(|e| format!("{}: {e}", parent.display()))?;
     let archive = parent.join(out.file_name().unwrap());
-    let api = archive.with_extension("h");
-    let mut inputs = vec![source, header, Path::new(&o.project), c.config.as_path()];
+    let rust = archive.with_extension("rs");
+    let rust_marker = crate::embed_rust::MARKER.as_bytes();
+    let mut declarations = vec![Declaration {
+        source: header.to_owned(), destination: archive.with_extension("h"), staged: "api.h", marker: HEADER,
+    }];
+    if o.rust_bindings {
+        declarations.push(Declaration {
+            source: header.with_extension("rs"), destination: rust.clone(), staged: "api.rs", marker: rust_marker,
+        });
+    }
+    let mut inputs = vec![source, Path::new(&o.project), c.config.as_path()];
+    for d in &declarations {
+        if !starts_with(&d.source, d.marker) {
+            return Err(format!("--staticlib: missing or invalid generated {}", d.staged));
+        }
+        inputs.push(&d.source);
+    }
     inputs.extend(deps.iter().chain(&c.watched_configs).map(PathBuf::as_path));
-    let check = || -> Result<(File, bool), String> {
+    let check = || -> Result<(File, Vec<bool>), String> {
         let lock = File::open(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         lock.lock().map_err(|e| format!("--staticlib: cannot lock {}: {e}", parent.display()))?;
-        let has_header = existing(&api, HEADER, &inputs)?;
-        if existing(&archive, ARCHIVE, &inputs)? && !has_header {
+        let saved = declarations.iter().map(|d| existing(&d.destination, d.marker, &inputs)).collect::<Result<Vec<_>, _>>()?;
+        if existing(&archive, ARCHIVE, &inputs)? && !saved[0] {
             return Err(format!("--staticlib refuses to replace {} without its generated header", archive.display()));
         }
-        Ok((lock, has_header))
+        if !o.rust_bindings && rust.is_file() && starts_with(&rust, rust_marker) {
+            return Err(format!("--staticlib would leave stale Rust declarations in {}. Use --rust-bindings or a different output name", rust.display()));
+        }
+        Ok((lock, saved))
     };
     drop(check()?);
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -137,23 +193,13 @@ pub(super) fn build(o: &Opts, c: &Ctx, source: &Path, header: &Path, libs: &[Str
     fs::DirBuilder::new().mode(0o700).create(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let mut keep = false;
     let result = (|| {
-        let flags = prepare(o, c, source, header, &stage)?;
-        // Serialize the short publication step only. Two renames cannot be
-        // atomic as a pair, so keep the previous header until both succeed.
-        let backup = stage.join("previous.h");
+        // The compiler child may have used a different filesystem.
+        for d in &declarations {
+            fs::copy(&d.source, stage.join(d.staged)).map_err(|e| format!("--staticlib: copying {}: {e}", d.staged))?;
+        }
+        let flags = prepare(o, c, source, &stage)?;
         let (_lock, saved) = check()?;
-        if saved {
-            fs::hard_link(&api, &backup).map_err(|e| format!("--staticlib: cannot back up {}: {e}", api.display()))?;
-        }
-        fs::rename(stage.join("api.h"), &api).map_err(|e| format!("{}: {e}", api.display()))?;
-        if let Err(e) = fs::rename(stage.join("lib.a"), &archive) {
-            let undo = if saved { fs::rename(&backup, &api) } else { fs::remove_file(&api) };
-            if let Err(err) = undo {
-                keep = true;
-                return Err(format!("{}: {e}, cannot restore {}: {err}, files retained in {}", archive.display(), api.display(), stage.display()));
-            }
-            return Err(format!("{}: {e}", archive.display()));
-        }
+        publish(&stage, &archive, &declarations, &saved, &mut keep)?;
         if o.verbose || cfg!(target_os = "macos") {
             eprintln!("tsn: link the host with {} followed by {}", archive.display(), flags.join(" "));
         }
@@ -163,4 +209,47 @@ pub(super) fn build(o: &Opts, c: &Ctx, source: &Path, header: &Path, libs: &[Str
         let _ = fs::remove_dir_all(stage);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_renames_restore_each_previous_declaration() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tsn-test-staticlib-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let stage = dir.join("stage");
+        let archive = dir.join("out.a");
+        fs::write(&archive, b"old archive").unwrap();
+        let declarations = ["api.h", "api.rs"].map(|staged| Declaration {
+            source: PathBuf::new(), destination: dir.join(staged), staged, marker: b"",
+        });
+        // Fail each rename in turn by omitting the staged source. A new
+        // declaration must disappear, an old one must be restored.
+        for missing in ["api.h", "api.rs", "lib.a"] {
+            for saved in [[false, false], [true, false], [true, true]] {
+                fs::create_dir(&stage).unwrap();
+                for (d, exists) in declarations.iter().zip(saved) {
+                    if exists { fs::write(&d.destination, b"old declaration").unwrap(); }
+                    if d.staged != missing { fs::write(stage.join(d.staged), b"new declaration").unwrap(); }
+                }
+                let mut keep = false;
+                assert!(publish(&stage, &archive, &declarations, &saved, &mut keep).is_err());
+                assert!(!keep);
+                fs::remove_dir_all(&stage).unwrap();
+                for (d, exists) in declarations.iter().zip(saved) {
+                    if exists {
+                        assert_eq!(fs::read(&d.destination).unwrap(), b"old declaration");
+                        fs::remove_file(&d.destination).unwrap();
+                    } else {
+                        assert!(!d.destination.exists());
+                    }
+                }
+                assert_eq!(fs::read(&archive).unwrap(), b"old archive");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

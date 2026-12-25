@@ -3,8 +3,8 @@
 `tsn build --staticlib` turns a TypeScript entry and its dependencies into a native
 archive with a generated C header. The host owns `main`, input, rendering and
 the schedule. The module keeps its state across calls. This experimental
-interface has been tested on Linux x86-64. Rebuild callers against the header
-from the same build whenever the interface or compiler changes.
+interface supports C, C++ and Rust callers. Rebuild callers using the
+declarations from the same build whenever the interface or compiler changes.
 
 ## Try it
 
@@ -67,11 +67,43 @@ cc -std=c11 -ffp-contract=off host.c libgame.a -lm -ldl -pthread -o host
 Expect `(10, 20)`, `(11, 20)` and `(12, 20)` on separate lines. The compiler
 uses the C backend at `-O2`, a native compiler and `ar`. Run with `-v` for
 link flags. For a faster development build, pass `--cc-flag -O0`. Choose a
-dedicated output name. The driver checks the sibling header and links a
-probe before replacing the output pair. It never runs that probe.
+dedicated output name. The driver checks the output paths and links a C
+probe before replacing the files. It never runs that probe.
 
-The [Rust example](../examples/embed/host.rs) mirrors the generated layout
-with `#[repr(C)]` and `extern "C"`. From the repository root, run
+## Rust hosts
+
+Add `--rust-bindings` to generate `libgame.rs` beside `libgame.h` and
+`libgame.a` in the same build.
+
+```sh
+tsn build --staticlib --rust-bindings game.ts -o libgame.a
+```
+
+Include the generated file in a module. This example assumes that the Rust
+source and the generated file are in the same directory.
+
+```rust
+mod ffi {
+    include!("libgame.rs");
+}
+```
+
+The generated module uses only `core`. It declares the raw C functions,
+status codes and `#[repr(C)]` callback table. To implement the callback
+above, write an `unsafe extern "C"` function and set `host_draw: Some(draw)`
+when constructing `ffi::tsn_host`. Every declared callback is required. Link the
+archive with `rustc -L native=. -l static=game` plus the platform link
+flags. Generation does not invoke Rust or require bindgen.
+
+If a generated `.rs` already exists, keep using `--rust-bindings` for that
+output. A C-only rebuild would leave stale signatures, so the driver
+rejects it. It also refuses to overwrite a handwritten `.rs` file or a
+linked destination. Wait for the build to succeed before reading any of
+the files. They are published with separate renames.
+
+The [Rust example](../examples/embed/host.rs) uses `include!(env!("TSN_BINDINGS"))`.
+Its [build script](../examples/embed/run.sh) supplies the absolute path and
+linker flags. From the repository root, run
 
 ```sh
 examples/embed/run.sh DDWWDAS
@@ -79,8 +111,8 @@ examples/embed/run.sh DDWWDAS
 
 This sends one scripted key per frame. TypeScript updates the position and
 calls Rust to draw a sprite in a 160 × 96 CPU framebuffer. The example saves
-the last frame in `frame.ppm` in the working directory. It needs `rustc` and
-a matching `tsn` on `PATH` (or set `TSN` to an absolute executable path).
+the last frame in `frame.ppm` in the working directory. It needs Rust 1.82 or
+newer and a matching `tsn` on `PATH` (or set `TSN` to an absolute executable path).
 It requires no display or GPU.
 
 Run `tsn audit --staticlib game.ts` to analyze the same exports without
@@ -133,11 +165,33 @@ can already call them. Use a small entry to wrap other modules.
 | `boolean` | `uint8_t`, either 0 or 1 | `uint8_t *out` |
 | local `type TsnHandle = number` | `uint32_t` | `uint32_t *out` |
 | `void` | unavailable | no output parameter |
+| `string` | `const uint8_t *data, size_t bytes` | unavailable |
 | numeric typed array | `const T *data, size_t count` | unavailable |
+
+Rust uses `f64`, `u8` and `u32` for numbers, booleans and handles. Scalar
+results use `*mut T`. Strings and arrays use `*const T` followed by a
+`usize` length. For an empty buffer, check the length before calling
+`slice::from_raw_parts`, which requires a non-null pointer even at length zero.
 
 The host maintains its own resource table. Handles must be integers in
 `[0, 4294967295]`. TypeScript sees a numeric ID. Validate the ID and the
 resource lifetime in every callback. Never put a pointer into a handle.
+
+### Strings
+
+Use UTF-8 with an explicit byte count. Embedded NUL bytes are preserved.
+No terminator is required or guaranteed. String results are unsupported.
+
+* Host → TypeScript copies and decodes the bytes. A null pointer is valid
+  only for zero bytes. Invalid UTF-8 or an input longer than 536,870,888
+  bytes (`(1 << 29) - 24`) returns `TSN_ERR_ARGUMENT` before the function runs.
+  The resulting string's `.length` counts UTF-16 code units. For example,
+  a single emoji such as U+1F600 takes four UTF-8 bytes and two code units.
+* TypeScript → host lends read-only UTF-8 bytes for the duration of the
+  synchronous callback. Unpaired UTF-16 surrogates become U+FFFD. Copy
+  the bytes before returning if the host needs them later.
+
+### Numeric arrays
 
 Arrays support `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`,
 `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array` and `Float64Array`.
@@ -188,5 +242,7 @@ process. Async descriptor polling, child watchers, signal handlers, terminal
 mode changes and `process.exit` are unsupported. The embedder supplies its
 own I/O and graphics integrations.
 
-Run `tests/embed/run.sh` for C host tests with normal and forced GC, or
-`tests/embed/run.sh --cc-flag -O0 --cc-flag -DTSN2_VERIFY` for a checked build.
+Run `tests/embed/run.sh` for C and Rust host tests with normal and forced GC,
+or `tests/embed/run.sh --cc-flag -O0 --cc-flag -DTSN2_VERIFY` for a checked
+build. The Rust tests compile the same bindings in editions 2021 and 2024,
+so use a compiler with Rust 2024 support.

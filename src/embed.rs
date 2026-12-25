@@ -77,7 +77,9 @@ impl Signature {
             args.push("void *userdata".to_string());
         }
         for (i, &ty) in self.params.iter().enumerate() {
-            if let Some((t, _)) = ty.view() {
+            if ty == Ty::String {
+                args.push(format!("const uint8_t *a{i}, size_t n{i} /* UTF-8 bytes */"));
+            } else if let Some((t, _)) = ty.view() {
                 args.push(format!("const {t} *a{i}, size_t n{i}"));
             } else {
                 args.push(format!("{} a{i}", ty.scalar()));
@@ -93,10 +95,15 @@ impl Signature {
         let name = &self.name;
         let _ = writeln!(o, "TSN2_NATIVE(tsn2_bridge_cb_{name}) {{");
         let mut args = vec!["tsn2_host_api.userdata".to_string()];
+        let mut strings = Vec::new();
         let _ = writeln!(o, "  if (argc != {}) goto invalid;", self.params.len());
         for (i, &ty) in self.params.iter().enumerate() {
             let v = format!("argv[{i}]");
-            if let Some((t, ek)) = ty.view() {
+            if ty == Ty::String {
+                let _ = writeln!(o, "  if (!tsn2_isstr({v})) goto invalid;");
+                strings.push(i);
+                args.push(format!("text{i}.p, text{i}.n"));
+            } else if let Some((t, ek)) = ty.view() {
                 let _ = writeln!(o, "  if (!tsn2_embed_view_ok({v}, {ek})) goto invalid;");
                 // No further JS execution between validation and the callback.
                 args.push(format!("(const {t} *)tsn2_ta_ptr(tsn2_ta({v})), tsn2_ta({v})->len"));
@@ -110,7 +117,25 @@ impl Signature {
             let _ = writeln!(o, "  {} result = 0;", self.result.scalar());
             args.push("&result".into());
         }
-        let _ = writeln!(o, "  if (tsn2_host_api.host_{name}({}) != 0) {{", args.join(", "));
+        let call = format!("tsn2_host_api.host_{name}({})", args.join(", "));
+        if strings.is_empty() {
+            let _ = writeln!(o, "  if ({call} != 0) {{");
+        } else {
+            // Flattening a rope can collect and detach other slices. Root all
+            // arguments and finish every flatten before borrowing any pointer.
+            o.push_str("  int status;\n  {\n    TSN2_TMP_ROOTS(argv, argc);\n");
+            for i in &strings {
+                let _ = writeln!(o, "    tsn2_flat_or_part(tsn2_s(argv[{i}]));");
+            }
+            for i in &strings {
+                let _ = writeln!(o, "    TsnEmbedText2 text{i} = tsn2_embed_utf8(argv[{i}]);");
+            }
+            let _ = writeln!(o, "    status = {call};");
+            for i in &strings {
+                let _ = writeln!(o, "    free(text{i}.owned);");
+            }
+            o.push_str("  }\n  if (status != 0) {\n");
+        }
         let _ = writeln!(o, "    tsn2_raise(TSN2_E_TYPE, \"host callback {name} failed\"); return TSN2_UNDEF;\n  }}");
         if self.result == Ty::Boolean {
             o.push_str("  if (result > 1) goto invalid;\n");
@@ -128,7 +153,9 @@ impl Signature {
         let n = self.params.len();
         let _ = writeln!(o, "  TsnV args[{}] = {{0}};\n  TSN2_TMP_ROOTS(args, {n});", n.max(1));
         for (i, &ty) in self.params.iter().enumerate() {
-            if let Some((_, ek)) = ty.view() {
+            if ty == Ty::String {
+                let _ = writeln!(o, "  if (!tsn2_embed_decode(a{i}, n{i}, &args[{i}])) return tsn2_embed_fail(TSN_ERR_ARGUMENT, \"invalid UTF-8 string\", false);");
+            } else if let Some((_, ek)) = ty.view() {
                 let _ = writeln!(o, "  if ((!a{i} && n{i}) || n{i} >= TSN2_BYTES_MAX / sizeof(*a{i})) return tsn2_embed_fail(TSN_ERR_ARGUMENT, \"invalid typed array\", false);");
                 let _ = writeln!(o, "  args[{i}] = tsn2_embed_copy(a{i}, n{i}, {ek});");
                 o.push_str("  if (tsn2_pend) return tsn2_embed_exception(false);\n");
@@ -189,6 +216,9 @@ extern "C" {
 /* One runtime per process. Call from the initializing thread, without re-entry.
  * Array lengths are element counts. Export arguments are copied; callback
  * views are read-only borrows valid only until the callback returns.
+ * Strings are length-delimited UTF-8 and can contain NUL. Export inputs
+ * require valid UTF-8 (at most 536870888 bytes). Callback strings replace
+ * unpaired surrogates with U+FFFD and are borrowed like array views.
  * Callbacks return zero on success and write any scalar result to *out. */
 enum { TSN_OK = 0, TSN_ERR_STATE = 1, TSN_ERR_ARGUMENT = 2,
        TSN_ERR_EXCEPTION = 3, TSN_ERR_RESULT = 4 };

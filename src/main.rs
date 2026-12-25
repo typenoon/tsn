@@ -18,6 +18,7 @@ mod diag;
 mod decorators;
 mod driver;
 mod embed;
+mod embed_rust;
 mod embed_sig;
 pub mod emit_c;
 pub mod emit_gc;
@@ -113,7 +114,7 @@ fn main_inner() {
         println!("tsn {} — ahead-of-time TypeScript-to-native compiler\n", env!("CARGO_PKG_VERSION"));
         println!("usage: tsn run [options] <entry.ts | tsconfig.json | dir> [--] [args...]   compile (cached), link and run");
         println!("       tsn build <entry.ts | tsconfig.json | dir> -o <executable>              write an executable");
-        println!("       tsn build --staticlib <entry.ts> -o <library.a>                         write an archive and C header");
+        println!("       tsn build --staticlib [--rust-bindings] <entry.ts> -o <library.a>       write an archive, C header and optional Rust declarations");
         println!("       tsn build <entry.ts | tsconfig.json | dir>                              write the C (TSN_OUT, default out.c)");
         println!("       tsn check <entry.ts | tsconfig.json | dir>                              type check and verify compilation");
         println!("       tsn audit [options] <entry.ts | tsconfig.json | dir>                    audit LIR for type-divergence & deopts");
@@ -125,7 +126,7 @@ fn main_inner() {
         std::process::exit(0);
     }
     // `tsn run <entry>` / `tsn build <entry> -o <exe>`: the one-command driver (driver.rs); runs `tsn build <tsconfig>` as a child
-    if args.len() >= 2 && (args[1] == "run" || (args[1] == "build" && args.iter().any(|a| a == "-o" || a == "--staticlib"))) {
+    if args.len() >= 2 && (args[1] == "run" || (args[1] == "build" && args.iter().any(|a| a == "-o" || a == "--staticlib" || a == "--rust-bindings"))) {
         std::process::exit(driver::main(&args));
     }
     // `tsn report`: explicit user/agent-initiated bug/unsupported/perf report
@@ -189,7 +190,7 @@ fn main_inner() {
             println!("Exit codes: 0 = ok, 1 = diagnostics, 2 = CLI/config/internal error.");
         } else {
             println!("usage: tsn build [--no-cache] [--release] [--strip] [--cc-flag F]... [--backend c|forge] [-v] <entry.ts | tsconfig.json | dir> -o <executable>");
-            println!("       tsn build --staticlib <entry.ts> -o <library.a>   (also writes library.h)");
+            println!("       tsn build --staticlib [--rust-bindings] <entry.ts> -o <library.a>   (also writes library.h and optionally library.rs)");
             println!("       tsn build [--format json|human] <entry.ts | tsconfig.json | dir>   (emit C to $TSN_OUT or out.c)");
             println!("  --release   the C backend, optimized by the C compiler (slower to build, smaller and faster to run)");
             println!("  --strip     strip the executable after linking (needs `strip` on PATH; the smallest binaries)");
@@ -199,6 +200,10 @@ fn main_inner() {
     }
     let cmd_name: &'static str = if audit_opts.is_some() { "audit" } else if check { "check" } else { "build" };
     if check {
+        if args.iter().any(|a| a == "--rust-bindings") {
+            eprintln!("tsn: --rust-bindings requires `tsn build --staticlib`");
+            std::process::exit(2);
+        }
         args[1] = "build".into();
     }
     let dopts = if let Some(ref ao) = audit_opts {

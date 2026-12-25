@@ -6,7 +6,7 @@ use tsrs_core::P;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
-    Number, Boolean, Void, Handle,
+    Number, Boolean, Void, Handle, String,
     U8, U8Clamped, I8, U16, I16, U32, I32, F32, F64,
 }
 
@@ -83,10 +83,11 @@ fn annotation(file: P<SourceFile>, names: &Bindings, node: P<Node>, result: bool
     let Some(t) = node.type_node() else {
         return Err(error(file, node, &format!("{label} needs an explicit type annotation")));
     };
-    let unsupported = || error(file, t, &format!("unsupported type for {label}. Use number, boolean, TsnHandle, a numeric typed array parameter or a void result"));
+    let unsupported = || error(file, t, &format!("unsupported type for {label}. Use number, boolean, TsnHandle, a string or numeric typed array parameter, or a void result"));
     let reference = match t.kind() {
         Kind::NumberKeyword => return Ok(Ty::Number),
         Kind::BooleanKeyword => return Ok(Ty::Boolean),
+        Kind::StringKeyword if !result => return Ok(Ty::String),
         Kind::VoidKeyword if result => return Ok(Ty::Void),
         Kind::TypeReference => t.as_type_reference_node(),
         _ => return Err(unsupported()),
@@ -225,19 +226,19 @@ mod tests {
             declare function host_1(id: TsnHandle, value: boolean): void;
             export function tick($时间: number, flag: boolean): TsnHandle { return 1; }
             export type TsnHandle = number;
-            declare function sample(p: Float32Array): number;
+            declare function sample(name: string, p: Float32Array): number;
             export function submit(a: Uint8Array, b: Uint8ClampedArray, c: Int8Array,
                 d: Uint16Array, e: Int16Array, f: Uint32Array, g: Int32Array,
                 h: Float32Array, i: Float64Array): boolean { return true; }
-            export function end(): void {}
+            export function end(reason: string): void {}
         "#).unwrap();
         assert_eq!(api.exports.len(), 3);
         assert_eq!(api.imports.len(), 2);
         assert_eq!(api.exports[0], Signature { name: "tick".into(), params: vec![Number, Boolean], result: Handle });
         assert_eq!(api.exports[1], Signature { name: "submit".into(), params: vec![U8, U8Clamped, I8, U16, I16, U32, I32, F32, F64], result: Boolean });
-        assert_eq!(api.exports[2], Signature { name: "end".into(), params: vec![], result: Void });
+        assert_eq!(api.exports[2], Signature { name: "end".into(), params: vec![String], result: Void });
         assert_eq!(api.imports[0], Signature { name: "host_1".into(), params: vec![Handle, Boolean], result: Void });
-        assert_eq!(api.imports[1], Signature { name: "sample".into(), params: vec![F32], result: Number });
+        assert_eq!(api.imports[1], Signature { name: "sample".into(), params: vec![String, F32], result: Number });
     }
 
     #[test]
@@ -264,7 +265,9 @@ mod tests {
             "export const f = (): void => {};",
             "export { f } from './other';",
             "declare function h(x: number): Uint8Array;",
-            "declare function h(x: string): void;",
+            "declare function h(): string;",
+            "export function f(): string { return ''; }",
+            "declare function h(x: String): void;",
             "declare function h(): void; declare function h(): void;",
             "declare function h(): void; function h(): void {}",
             "export declare function h(): void;",

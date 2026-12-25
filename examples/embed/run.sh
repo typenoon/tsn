@@ -24,7 +24,7 @@ done
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/tsn-frame.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-"${TSN:-tsn}" build --staticlib "$src/frame.ts" -o "$tmp/libframe.a" ${flags[@]+"${flags[@]}"}
+"${TSN:-tsn}" build --staticlib --rust-bindings "$src/frame.ts" -o "$tmp/libframe.a" ${flags[@]+"${flags[@]}"}
 
 link=(-l m)
 if [[ $(uname -s) == Darwin ]]; then
@@ -36,5 +36,6 @@ if [[ $(uname -s) == Darwin ]]; then
 else
     link+=(-l dl -C link-arg=-pthread)
 fi
-rustc --edition=2021 "$src/host.rs" -L "native=$tmp" -l static=frame "${link[@]}" -o "$tmp/host"
+TSN_BINDINGS="$(cd "$tmp" && pwd)/libframe.rs" \
+    rustc --edition=2021 "$src/host.rs" -L "native=$tmp" -l static=frame "${link[@]}" -o "$tmp/host"
 "$tmp/host" ${keys[@]+"${keys[@]}"}

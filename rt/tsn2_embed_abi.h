@@ -57,6 +57,33 @@ TSN2_FN int tsn2_embed_ready(void) {
   return tsn2_embed_done(false);
 }
 
+// UTF-8 bytes bound the resulting UTF-16 unit count. Reject oversize spans
+// before reading them, keeping the decoder below tsn2_salloc{1,2}'s limit.
+TSN2_FN bool tsn2_embed_decode(const uint8_t *src, size_t n, TsnV *out) {
+  if ((!src && n) || n > (1u << 29) - 24) return false;
+  TsnStr2 *s = n ? tsn2_utf8_decode(src, n, true) : tsn2_str_empty();
+  if (!s) return false;
+  *out = tsn2_sv(s);
+  return true;
+}
+
+typedef struct { const uint8_t *p; size_t n; char *owned; } TsnEmbedText2;
+// All string arguments are already flat or slices. From here to the return
+// of the synchronous callback there is no further GC or JS execution.
+TSN2_FN TsnEmbedText2 tsn2_embed_utf8(TsnV x) {
+  TsnStr2 *s = tsn2_s(x);
+  uint32_t off;
+  TsnStr2 *f = tsn2_flat_at(s, &off);
+  if (f->kind == TSN2_S1) {
+    const uint8_t *p = tsn2_s1p(f) + off;
+    if (tsn2_ascii_run(p, 0, s->len) == s->len)
+      return (TsnEmbedText2){p, s->len, NULL};
+  }
+  size_t n;
+  char *p = tsn2_node_utf8(x, &n);
+  return (TsnEmbedText2){(const uint8_t *)p, n, p};
+}
+
 #ifdef TSN2_EMBED_VIEWS
 TSN2_FN bool tsn2_embed_view_ok(TsnV x, uint32_t ek) {
   if (!tsn2_is_bytes(x)) return false;

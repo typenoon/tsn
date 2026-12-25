@@ -5337,9 +5337,10 @@ fn solve_program<'a>(funcs: &'a [mir::Func], roots: &Roots, opts: Opts, assumed:
         let args: Vec<_> = params.iter().map(|&ty| match ty {
             Ty::Number => AV::num(Range::ANY),
             Ty::Boolean => AV::prim(P_BOOL),
+            Ty::String => AV::prim(P_STR),
             Ty::Handle => AV::num(Range::U32),
             Ty::Void => unreachable!(),
-            view => ta::embed_view(&g, view),
+            Ty::U8 | Ty::U8Clamped | Ty::I8 | Ty::U16 | Ty::I16 | Ty::U32 | Ty::I32 | Ty::F32 | Ty::F64 => ta::embed_view(&g, ty),
         }).collect();
         g.enter_fn(fidx[id], &args, &AV::prim(P_UNDEF));
     }
@@ -7689,6 +7690,30 @@ mod tests {
         assert!(ops().any(|op| matches!(op, LOp::Opt(OOp::TaGet(_, _, 7, _)))));
         assert!(ops().any(|op| matches!(op, LOp::Opt(OOp::TaSet(_, _, _, 7)))));
         assert!(!ops().any(|op| matches!(op, LOp::GetElemV(..) | LOp::SetElemV(..))));
+    }
+
+    #[test]
+    fn embed_string_length_requires_only_string_callers() {
+        // The wrapper decodes a primitive string. A second JS caller can
+        // pass an array to the same parameter, despite its TS annotation.
+        for mixed in [false, true] {
+            let extra = if mixed {
+                vec![Op::NewArr(vec![]), Op::Call(3, 5, vec![5, 2, 2, 5])]
+            } else {
+                vec![]
+            };
+            let (mut funcs, mut roots) = embed_program(extra);
+            roots.exports[0].1[3] = crate::embed_sig::Ty::String;
+            funcs[2].blocks[0].insts[6].op = Op::GetProp(3, "length".into());
+            let g = solve_program(&funcs, &roots, Opts::ALL, None).ok().unwrap();
+            let arg = &g.vals[2][3];
+            assert!(!arg.top);
+            assert_eq!(arg.prim, P_STR);
+            assert_eq!(arg.objs.len(), usize::from(mixed));
+            let preds = finish(&g, Opts::ALL, &[]);
+            let pred = &preds.funcs[&funcs[2].id];
+            assert_eq!(matches!(pred.insts.get(&6), Some(IPred::StrLen)), !mixed);
+        }
     }
 
     #[test]

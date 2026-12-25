@@ -1,5 +1,10 @@
-// A dependency-free Rust host. The ABI declarations mirror libframe.h.
-use std::ffi::{c_char, c_int, c_void, CStr};
+// Build with run.sh. tsn generates the callback table and function signatures.
+mod ffi {
+    include!(env!("TSN_BINDINGS"));
+}
+
+use ffi::*;
+use std::ffi::{c_int, c_void, CStr};
 use std::fs::File;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -7,20 +12,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 const WIDTH: usize = 160;
 const HEIGHT: usize = 96;
 const SURFACE: u32 = 1;
-
-#[repr(C)]
-struct Host {
-    userdata: *mut c_void,
-    draw_sprite: unsafe extern "C" fn(*mut c_void, u32, *const f32, usize, u8) -> c_int,
-}
-
-extern "C" {
-    fn tsn_embed_init(host: *const Host) -> c_int;
-    fn tsn_export_frame(surface: u32, w: u8, a: u8, s: u8, d: u8) -> c_int;
-    fn tsn_embed_step(pending: *mut c_int) -> c_int;
-    fn tsn_embed_close() -> c_int;
-    fn tsn_embed_last_error() -> *const c_char;
-}
 
 struct Canvas {
     rgb: Vec<u8>,
@@ -75,7 +66,7 @@ unsafe extern "C" fn draw_sprite(
 }
 
 fn check(status: c_int) -> Result<(), String> {
-    if status == 0 {
+    if status == TSN_OK {
         return Ok(());
     }
     let message = unsafe { CStr::from_ptr(tsn_embed_last_error()) }.to_string_lossy();
@@ -90,9 +81,9 @@ fn run(keys: &[u8]) -> Result<Canvas, String> {
         frames: 0,
     };
     let ptr = std::ptr::addr_of_mut!(canvas);
-    let host = Host {
+    let host = tsn_host {
         userdata: ptr.cast(),
-        draw_sprite,
+        host_drawSprite: Some(draw_sprite),
     };
     check(unsafe { tsn_embed_init(&host) })?;
     // Rust drives one frame per key. A game could poll its input device here.

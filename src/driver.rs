@@ -64,6 +64,7 @@ mod embed_archive;
 #[derive(Clone)]
 struct Opts {
     staticlib: bool,
+    rust_bindings: bool,
     cache: bool,
     watch: bool,
     out: Option<String>,
@@ -84,14 +85,14 @@ struct Opts {
     prog_args: Vec<String>,
 }
 
-const USAGE: &str = "usage: tsn run [--watch] [--no-cache] [--release] [--cc-flag F]... [--backend c|forge] [--format json] [--max-errors N] [-v] <entry.ts | tsconfig.json | dir> [--] [args...]\n       tsn build [--no-cache] [--release] [--strip] [--cc-flag F]... [--backend c|forge] [-v] <entry.ts | tsconfig.json | dir> -o <executable>\n       tsn build --staticlib <entry.ts> -o <library.a>  (C backend, also writes library.h)\n  (default backend: forge, fast to build, where available; --release: the C backend, optimized by the C compiler)";
+const USAGE: &str = "usage: tsn run [--watch] [--no-cache] [--release] [--cc-flag F]... [--backend c|forge] [--format json] [--max-errors N] [-v] <entry.ts | tsconfig.json | dir> [--] [args...]\n       tsn build [--no-cache] [--release] [--strip] [--cc-flag F]... [--backend c|forge] [-v] <entry.ts | tsconfig.json | dir> -o <executable>\n       tsn build --staticlib [--rust-bindings] <entry.ts> -o <library.a>  (C backend, also writes library.h and optionally library.rs)\n  (default backend: forge, fast to build, where available; --release: the C backend, optimized by the C compiler)";
 
 /// Forge's object code is wired up for Linux x86_64 / arm64 and macOS arm64 (src/emit_forge.rs `triple`;
 /// tools/forge/forge-cc.sh); elsewhere the C backend builds the program
 const FORGE_PLATFORM: bool = cfg!(feature = "forge") && cfg!(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "macos", target_arch = "aarch64")));
 
 fn parse(args: &[String], is_run: bool) -> Result<Opts, String> {
-    let mut o = Opts { staticlib: false, cache: true, watch: false, out: None, cc_flags: vec![], verbose: false, diag_args: vec![], forge: false, forge_explicit: false, strip: false, project: String::new(), prog_args: vec![] };
+    let mut o = Opts { staticlib: false, rust_bindings: false, cache: true, watch: false, out: None, cc_flags: vec![], verbose: false, diag_args: vec![], forge: false, forge_explicit: false, strip: false, project: String::new(), prog_args: vec![] };
     let (mut backend, mut release) = (None, false);
     let mut i = 0;
     while i < args.len() {
@@ -108,6 +109,7 @@ fn parse(args: &[String], is_run: bool) -> Result<Opts, String> {
             "--watch" | "-w" if is_run => o.watch = true,
             "--no-cache" => o.cache = false,
             "--staticlib" if !is_run => o.staticlib = true,
+            "--rust-bindings" => o.rust_bindings = true,
             "-v" | "--verbose" => o.verbose = true,
             "--release" => release = true,
             // (`tsn build -o` writes the executable; `tsn run` has no file of the user's to strip: the cached binary stays as it is)
@@ -142,6 +144,9 @@ fn parse(args: &[String], is_run: bool) -> Result<Opts, String> {
             _ => return Err(format!("unexpected argument {a}")),
         }
         i += 1;
+    }
+    if o.rust_bindings && !o.staticlib {
+        return Err("--rust-bindings requires `tsn build --staticlib`".into());
     }
     if o.project.is_empty() {
         return Err("missing entry file or tsconfig".into());
@@ -654,9 +659,12 @@ fn build(o: &Opts, c: &Ctx) -> Result<Built, BuildErr> {
     }
     let mut cmd = Command::new(&exe);
     let header = tmp.join("out.h");
-    cmd.env_remove(crate::embed::HEADER);
+    cmd.env_remove(crate::embed::HEADER).env_remove(crate::embed_rust::SWITCH);
     if o.staticlib {
         cmd.env(crate::embed::HEADER, "1").env_remove("TSN_BACKEND").env_remove("TSN_V2_SPLIT");
+        if o.rust_bindings {
+            cmd.env(crate::embed_rust::SWITCH, "1");
+        }
     }
     let forge_obj = tmp.join("out.o");
     let forge = o.forge;
@@ -862,7 +870,7 @@ pub fn main(args: &[String]) -> i32 {
         let flags = if is_run {
             "  --watch     rebuild and rerun when a source file changes\n  --no-cache  always rebuild\n  --release   the C backend, optimized by the C compiler (slower to build, smaller and faster to run)\n  --cc-flag F pass F to the C compiler\n  --backend B c or forge (the default where Forge is available: Forge object code, built with cargo feature `forge`)\n  -v          say what the driver does\n"
         } else {
-            "  --no-cache  always rebuild\n  --release   the C backend, optimized by the C compiler (slower to build, smaller and faster to run)\n  --strip     strip the executable after linking (needs `strip`; the smallest binaries)\n  --cc-flag F pass F to the C compiler\n  --backend B c or forge (the default where Forge is available: Forge object code, built with cargo feature `forge`)\n  -v          say what the driver does\n"
+            "  --no-cache  always rebuild\n  --release   the C backend, optimized by the C compiler (slower to build, smaller and faster to run)\n  --rust-bindings  generate Rust declarations beside the --staticlib C header\n  --strip     strip the executable after linking (needs `strip`; the smallest binaries)\n  --cc-flag F pass F to the C compiler\n  --backend B c or forge (the default where Forge is available: Forge object code, built with cargo feature `forge`)\n  -v          say what the driver does\n"
         };
         println!("{USAGE}\n\n{flags}Cache: $TSN_CACHE_DIR or ~/.cache/tsn (executables by content fingerprint; at most 64 kept)");
         return if args.len() < 3 { 2 } else { 0 };
@@ -889,7 +897,7 @@ pub fn main(args: &[String]) -> i32 {
     if !is_run {
         let out = o.out.clone().unwrap();
         return match obtain(&o, &c) {
-            // The archive builder has already published the pair, including its header.
+            // The archive builder has already published all outputs.
             Ok(b) => match if o.staticlib { Ok(0) } else { std::fs::copy(&b.exe, &out) } {
                 Ok(_) => {
                     if o.strip {
@@ -1075,10 +1083,14 @@ mod tests {
         let words = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let good = words(&["--staticlib", "lib.ts", "-o", "lib.a"]);
         let o = parse(&good, false).unwrap();
-        assert!(o.staticlib && !o.forge && !o.cache);
+        assert!(o.staticlib && !o.rust_bindings && !o.forge && !o.cache);
+        let bindings = words(&["--rust-bindings", "--staticlib", "lib.ts", "-o", "lib.a"]);
+        assert!(parse(&bindings, false).unwrap().rust_bindings);
+        assert!(parse(&words(&["--rust-bindings", "lib.ts"]), true).is_err());
         assert!(parse(&good, true).is_err());
         for args in [
             &["--staticlib", "lib.ts"][..],
+            &["--rust-bindings", "lib.ts", "-o", "lib.a"],
             &["--staticlib", "lib.ts", "-o", "lib.ts"],
             &["--staticlib", "--backend", "forge", "lib.ts", "-o", "lib.a"],
             &["--staticlib", "--strip", "lib.ts", "-o", "lib.a"],
