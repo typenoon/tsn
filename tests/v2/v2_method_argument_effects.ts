@@ -41,3 +41,9 @@ function read(o: any) {
     return [o.slice((trace += "A", 0)), trace];
 }
 console.log(read({ get slice() { trace += "G"; return () => 1; } }).join(","));
+
+// A guarded string native must not share a literal with a custom target,
+// even when there are more arguments than the runtime's small call buffer.
+function many(o: any) { return o.match(/a/, 1, 2, 3, 4, 5, 6, 7, 8); }
+const custom = { match: save };
+console.log(many(custom), many(custom), seen[2] !== seen[3]);

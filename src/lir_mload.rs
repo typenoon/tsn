@@ -88,6 +88,10 @@ fn inert(i: &mir::Inst, p: &FuncPred, drop: &FxHashSet<ValId>) -> bool {
         return true;
     }
     match (&i.op, p.insts.get(&i.dst)) {
+        // A literal with a compiled matcher is well-formed (tsn2_re_compile
+        // skips syntax validation). Its creation cannot execute user code.
+        // Leave other patterns at their original exception point.
+        (Op::RegExpLit(pattern, flags), _) => super::regex_c::mark(pattern, flags).is_some(),
         // (made inside the comparison / search that uses it: nothing runs here)
         (Op::GetElem(..), Some(IPred::StrElemEq)) => true,
         (Op::GetProp(..), Some(IPred::StrLen | IPred::TaLen)) | (Op::Bin(..), Some(IPred::NumPrim)) | (Op::CallMethod(..), Some(IPred::MathFn(_) | IPred::StrCharCode | IPred::StrCharCodeI32)) => true,

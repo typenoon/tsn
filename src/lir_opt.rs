@@ -651,6 +651,8 @@ fn re_shared(m: &mir::Func, pred: &super::predict::FuncPred, dropped: &FxHashSet
                 // Only CallNativeS unshares a literal on a receiver miss.
                 // A method loaded before its arguments can keep its argument.
                 && mv.is_none_or(|x| dropped.contains(&x))
+                // tsn2p_callm_ru copies up to eight arguments on a miss.
+                && args.len() <= 8
                 && RE_SHARED_NATIVES.iter().any(|r| r.0 == *f)
             {
                 ok.insert(a0);
