@@ -1844,9 +1844,9 @@ pub(super) fn inst(s: &mut Sp, i: &mir::Inst) -> bool {
             s.opt.keys_n.insert(i.dst, l);
             true
         }
-        // A fixed Number predicate on a proven number needs neither a tagged call nor an exception edge.
-        // For both infinities (and NaN) the difference is NaN, including when truncation returns x itself.
-        (Op::CallMethod(o, _, args, _), Some(IPred::GNative(f @ ("tsn2_number_isfinite" | "tsn2_number_isnan" | "tsn2_number_isinteger"))))
+        // Fixed Number.isFinite and Number.isNaN on a proven number need neither a tagged call nor an exception edge.
+        // Leave Number.isInteger on the NUM_FAST CallNative path so both backends keep their inline integer tests.
+        (Op::CallMethod(o, _, args, _), Some(IPred::GNative(f @ ("tsn2_number_isfinite" | "tsn2_number_isnan"))))
             if args.len() == 1 && numeric(rep(s, args[0])) =>
         {
             if pred.insts.get(o) == Some(&IPred::GPin) {
@@ -1856,8 +1856,7 @@ pub(super) fn inst(s: &mut Sp, i: &mir::Inst) -> bool {
             let test = if *f == "tsn2_number_isnan" {
                 LOp::F64Cmp(BinOp::StrictNe, x, x)
             } else {
-                let y = if *f == "tsn2_number_isinteger" { push(s, LTy::F64, OOp::MathFn("tsn2p_trunc", x)) } else { x };
-                let diff = s.push(LTy::F64, LOp::F64Bin(BinOp::Sub, x, y));
+                let diff = s.push(LTy::F64, LOp::F64Bin(BinOp::Sub, x, x));
                 let zero = s.push(LTy::F64, LOp::ConstF64(0.0));
                 LOp::F64Cmp(BinOp::StrictEq, diff, zero)
             };
@@ -3300,7 +3299,7 @@ mod number_tests {
 
     #[test]
     fn fixed_number_predicates_are_unboxed_only_for_numbers() {
-        for (name, f) in [("isFinite", "tsn2_number_isfinite"), ("isNaN", "tsn2_number_isnan"), ("isInteger", "tsn2_number_isinteger")] {
+        for (name, f) in [("isFinite", "tsn2_number_isfinite"), ("isNaN", "tsn2_number_isnan")] {
             for arg in [Rep::F64, Rep::I32, Rep::I64] {
                 let l = lower(name, Some(f), arg, false);
                 let ops = &l.blocks[0].insts;
@@ -3311,6 +3310,16 @@ mod number_tests {
                 let l = lower(name, Some(f), arg, false);
                 assert!(l.blocks[0].insts.iter().any(|i| matches!(i.op, LOp::Opt(OOp::CallNative(..)))));
             }
+        }
+    }
+
+    #[test]
+    fn number_is_integer_keeps_inline_native_path() {
+        for arg in [Rep::F64, Rep::I32, Rep::I64] {
+            let l = lower("isInteger", Some("tsn2_number_isinteger"), arg, false);
+            let ops = &l.blocks[0].insts;
+            assert!(ops.iter().any(|i| matches!(i.op, LOp::Opt(OOp::CallNative("tsn2_number_isinteger", _, _)))));
+            assert!(!ops.iter().any(|i| matches!(i.op, LOp::Opt(OOp::MathFn("tsn2p_trunc", _)))));
         }
     }
 
