@@ -9,6 +9,7 @@ tsn run   [options] <entry.ts | tsconfig.json | dir> [--] [args...]
 tsn build [options] <entry.ts | tsconfig.json | dir> -o <executable>
 tsn build <entry.ts | tsconfig.json | dir>                  # write the C only ($TSN_OUT, default out.c)
 tsn check [--format json] <entry.ts | tsconfig.json | dir>
+tsn audit [--staticlib] [--temps] [--all] [--format json] <entry.ts | tsconfig.json | dir>
 tsn explain <TSNxxxx | --list>
 ```
 
@@ -94,3 +95,46 @@ Each tsn diagnostic has a stable `TSNxxxx` code. The explanations are [docs/unsu
 tsn explain --list
 tsn explain TSN2001
 ```
+
+## Checking temporary allocations
+
+Use `tsn audit --temps --all entry.ts` to see temporary storage decisions
+alongside the regular audit findings. Add `--staticlib` for an exported
+library entry, or `--format json` for machine-readable locations. The audit
+runs without a linker. For example, save this as `entry.ts` and run
+`tsn audit --staticlib --temps --all entry.ts`.
+
+```ts
+function make(x: number) {
+  const a = new Float32Array(2);
+  a[0] = x;
+  return a;
+}
+function advance(a: Float32Array) { a[0] += 1; return a; }
+function read(a: Float32Array) { return a[0] + a[1]; }
+export function query(x: number): number { return read(advance(make(x))); }
+```
+
+When the compiler inlines these helpers into `query`, it can check every use
+of `a`. Finding `TSNP005` with category `temp-elided` points to the
+allocation. Each call gets private local slots, every execution initializes
+them, and each Float32 store rounds before the next read. If you save
+`a` in a module variable, the `temp-retained` finding points to that write
+and names the allocation. When only a control-flow edge shows the escape,
+the finding points to the allocation itself.
+
+This pass considers small dense numeric arrays, numeric record literals and
+built-in Float32Array and Float64Array allocations with constant lengths.
+It handles up to eight slots per object and 32 per function. Keys must name
+existing, fixed slots. The checker declines to replace a reference that can
+escape through a closure, exception, unexamined call or control-flow argument.
+It infers lifetimes from visible code. A host type signature provides no
+borrowing guarantee, and this pass does not remove `subarray` views.
+
+Only candidates considered by this pass have a decision. Other optimizations
+can already have removed a site. Inlined copies can have different outcomes.
+To compare fresh builds, set `TSN_V2_NO_TEMP=1` for one run and leave it
+unset for the other. `TSN_V2_STATS=1` reports static site counts. Measure
+runtime allocations separately. See the [local correctness argument and
+assumptions](../../tools/fv/temps.md) and run
+`python3 tools/fv/check_temps.py /path/to/tsn` to check the diagnostics.

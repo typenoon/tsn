@@ -285,7 +285,7 @@ fn lit_pick_plan(m: &mir::Func, pred: &crate::predict::FuncPred, uses: &FxHashMa
     for b in &m.blocks {
         for (j, i) in b.insts.iter().enumerate() {
             let Op::NewArr(xs) = &i.op else { continue };
-            if xs.is_empty() || xs.len() > 16 || !matches!(i.exc, mir::Exc::None) || pred.stack.contains_key(&i.dst) || lits.takes(i.dst) || uses.get(&i.dst).map(|u| u.0) != Some(1) {
+            if xs.is_empty() || xs.len() > 16 || !matches!(i.exc, mir::Exc::None) || pred.stack.contains_key(&i.dst) || matches!(pred.insts.get(&i.dst), Some(IPred::TempNew(..))) || lits.takes(i.dst) || uses.get(&i.dst).map(|u| u.0) != Some(1) {
                 continue;
             }
             if b.insts[j + 1..].iter().any(|r| matches!(&r.op, Op::GetElem(o, k) if *o == i.dst && *k != i.dst)) {
@@ -746,6 +746,12 @@ pub(super) fn start(s: &mut Sp) {
     s.opt.mload = super::lir_mload::plan(m, pred);
     s.opt.re_shared = re_shared(m, pred);
     s.opt.rx_caps = super::re_pred::caps_plan(m, &|dst, f| matches!(pred.insts.get(&dst), Some(IPred::StrMaybe(g) | IPred::StrNative(g)) if *g == f));
+    for (&v, ip) in &pred.insts {
+        if let IPred::TempNew(_, len) = ip {
+            s.opt.sr_base.insert(v, s.out.locals.len() as u32);
+            s.out.locals.extend(std::iter::repeat_n(LTy::F64, *len as usize));
+        }
+    }
     let mut groups: Vec<Vec<mir::ValId>> = Vec::new();
     let mut grouped: FxHashMap<mir::ValId, ()> = FxHashMap::default();
     for (bi, b) in m.blocks.iter().enumerate() {
@@ -1033,6 +1039,51 @@ fn assume_access(s: &mut Sp, i: &mir::Inst) -> bool {
 /// The specialized expansion of a MIR instruction, if its predictions give one. True: handled.
 pub(super) fn inst(s: &mut Sp, i: &mir::Inst) -> bool {
     let pred = s.pred;
+    // Certified scalar storage is private to the current invocation. Each
+    // execution initializes every slot, including unwritten typed-array zeros.
+    match (pred.insts.get(&i.dst), &i.op) {
+        (Some(IPred::TempNew(_, len)), op) => {
+            let base = s.opt.sr_base[&i.dst];
+            for index in 0..*len {
+                let x = match op {
+                    Op::NewArr(xs) | Op::NewObj(_, xs) => to_rep(s, xs[index as usize], LTy::F64),
+                    Op::Construct(..) => s.push(LTy::F64, LOp::ConstF64(0.0)),
+                    _ => unreachable!(),
+                };
+                push(s, LTy::V, OOp::LocalSet(base + index, x));
+            }
+            let unused = s.push(LTy::V, LOp::ConstUndef);
+            set(s, i.dst, unused);
+            return true;
+        }
+        (Some(IPred::TempSlot(slot)), Op::GetElem(o, _) | Op::GetProp(o, _)) => {
+            let x = push(s, LTy::F64, OOp::LocalGet(s.opt.sr_base[o] + slot));
+            // Match tsn2p_ta_load on float views. Ordinary slots preserve
+            // both valid arithmetic NaN signs, like tsn2_numr.
+            let value = match pred.insts.get(o) {
+                Some(IPred::TempNew(crate::mir_temps::Kind::F32 | crate::mir_temps::Kind::F64, _)) =>
+                    push(s, LTy::F64, OOp::MathFn("tsn2_canon", x)),
+                _ => x,
+            };
+            set(s, i.dst, value);
+            return true;
+        }
+        (Some(IPred::TempSlot(slot)), Op::SetElem(o, _, v) | Op::SetProp(o, _, v)) => {
+            let mut x = to_rep(s, *v, LTy::F64);
+            if matches!(pred.insts.get(o), Some(IPred::TempNew(crate::mir_temps::Kind::F32, _))) {
+                x = push(s, LTy::F64, OOp::MathFn("tsn2p_fround", x));
+            }
+            let write = push(s, LTy::V, OOp::LocalSet(s.opt.sr_base[o] + slot, x));
+            set(s, i.dst, write);
+            return true;
+        }
+        (Some(IPred::TempTest(truth)), _) => {
+            let x = s.push(LTy::Bool, LOp::ConstBool(*truth));
+            set(s, i.dst, x);
+            return true;
+        }
+        _ => {}
+    }
     // the length of an `Object.keys(x)` lowered to its count (State::keys_len)
     if let Op::GetProp(o, k) = &i.op
         && k == "length"

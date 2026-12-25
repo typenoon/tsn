@@ -175,6 +175,7 @@ Inspect diagnostics, performance specialization, or generated C:
 ```bash
 tsn check hello.ts            # full type check & static pipeline without invoking gcc
 tsn audit hello.ts            # static type-specialization & deopt audit (< 2s, no gcc)
+tsn audit --temps --all hello.ts  # show which numeric temporaries can use local slots
 tsn explain --list            # list every TSNxxxx diagnostic code
 tsn explain TSN1003           # show why a code exists and how to rewrite it
 TSN_OUT=out.c tsn build hello.ts

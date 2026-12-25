@@ -592,7 +592,7 @@ pub fn audit(c: &mut Checker, entry: P<SourceFile>, program: &Program, project_r
     let _reset = ResetLocs;
     let api = audit_opts.staticlib.then(|| crate::embed_sig::parse(entry)).transpose()?;
     let PreparedHir { mods, roots, opts, hint_files, pool, .. } = prepare_hir(c, entry, program, false, api.as_ref())?;
-    let lir = pool.install(|| units::audit_lir(&mods, &roots, opts, &hint_files))?;
+    let lir = pool.install(|| units::audit_lir(&mods, &roots, opts, &hint_files, audit_opts.temps))?;
     Ok(audit::analyze(&mods, &lir, project_root, audit_opts))
 }
 

@@ -361,6 +361,7 @@ pub struct AuditFunc {
 
 /// Whole-program LIR and specialization stats for `tsn audit` (no C emission or linking).
 pub struct AuditLir {
+    pub temps: rustc_hash::FxHashMap<hir::DeclId, Vec<super::mir_temps::Note>>,
     pub funcs: Vec<AuditFunc>,
     pub hinted_clones: usize,
     pub rcon_stats: predict::rcon::BudgetStats,
@@ -379,7 +380,8 @@ struct PreparedMir {
     resolved: hints::Resolved,
 }
 
-fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts, hint_files: &hints::Hints) -> Result<PreparedMir, String> {
+fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts, hint_files: &hints::Hints,
+    mut diagnostics: Option<&mut rustc_hash::FxHashMap<hir::DeclId, Vec<super::mir_temps::Note>>>) -> Result<PreparedMir, String> {
     let inits = &roots.inits;
     let mut resolved = hints::resolve(hint_files, mods);
     if !super::heat::on("spec") {
@@ -602,6 +604,25 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
             eprintln!("v2 emptyobj: {ns} sites in {nf} functions");
         }
     }
+    let enabled = opts.sr && opts.alloc && !opts.stack && !opts.ek && super::mir_temps::on()
+        && !super::acccount::on() && !super::esccount::on();
+    let mut temps = 0;
+    if enabled {
+        let bindings = super::mir_temps::builtins(mods, &funcs);
+        for f in &funcs {
+            if let Some(p) = preds.funcs.get_mut(&f.id) {
+                let (updates, notes) = super::mir_temps::analyze(f, p, &bindings, diagnostics.is_some());
+                if !notes.is_empty() && let Some(map) = diagnostics.as_deref_mut() {
+                    map.insert(f.id, notes);
+                }
+                temps += updates.values().filter(|x| matches!(x, predict::IPred::TempNew(..))).count();
+                p.insts.extend(updates);
+            }
+        }
+    }
+    if std::env::var_os("TSN_V2_STATS").is_some() {
+        eprintln!("v2 temps: {temps} sites ({})", if enabled { "enabled" } else { "disabled" });
+    }
     let inline_predicates = predict::budget_predicates(&mut preds, &funcs);
     let layout = super::emit_c::layout::Calls { inline_predicates, inits: funcs.iter().filter(|f| f.is_init).map(|f| f.id).collect(), calls };
     if std::env::var_os("TSN_V2_DUMP").is_some() {
@@ -634,8 +655,9 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
 }
 
 /// Lower the HIR modules' functions to optimized LIR for `tsn audit` (skips C emission, unit cache, modeval, and Forge).
-pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts, hint_files: &hints::Hints) -> Result<AuditLir, String> {
-    let prep = prepare_mir(mods, roots, opts, hint_files)?;
+pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts, hint_files: &hints::Hints, report_temps: bool) -> Result<AuditLir, String> {
+    let mut temps = rustc_hash::FxHashMap::default();
+    let prep = prepare_mir(mods, roots, opts, hint_files, report_temps.then_some(&mut temps))?;
     let PreparedMir { funcs, owner, preds, nothrow, repeated, loop_callees, .. } = prep;
     let none: Vec<FuncPred> = funcs.iter().map(FuncPred::none).collect();
     let once = |d: hir::DeclId| repeated.as_ref().is_some_and(|r| !r.contains(&d));
@@ -681,7 +703,7 @@ pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Op
             .collect::<Vec<_>>(),
     );
     crate::prof::mark("v2: audit LIR lowered");
-    Ok(AuditLir { funcs: out, hinted_clones: preds.clones.len(), rcon_stats: preds.rcon_stats })
+    Ok(AuditLir { temps, funcs: out, hinted_clones: preds.clones.len(), rcon_stats: preds.rcon_stats })
 }
 
 /// Lower the HIR modules' functions to C units, in parallel. Prints cache statistics when $TSN_V2_STATS is set.
@@ -690,7 +712,7 @@ pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Op
 /// emit_c_split.rs; a hinted clone belongs to its original's module), and what emit_c_layout.rs orders the code by.
 pub fn units(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts, hint_files: &hints::Hints, mut cycles: super::modeval::Cycles) -> Result<(Vec<Unit>, Vec<hir::DeclId>, rustc_hash::FxHashMap<hir::DeclId, usize>, super::modeval::Image, super::emit_c::layout::Calls), String> {
     let inits = &roots.inits;
-    let PreparedMir { funcs, module_vars, mut owner, preds, nothrow, repeated, loop_callees, inlined, layout, resolved } = prepare_mir(mods, roots, opts, hint_files)?;
+    let PreparedMir { funcs, module_vars, mut owner, preds, nothrow, repeated, loop_callees, inlined, layout, resolved } = prepare_mir(mods, roots, opts, hint_files, None)?;
     let none: Vec<FuncPred> = funcs.iter().map(FuncPred::none).collect();
     let dir = cache_dir();
     let once = |d: hir::DeclId| repeated.as_ref().is_some_and(|r| !r.contains(&d));

@@ -114,6 +114,19 @@ fn inlinable(f: &Func, s: &Site, caller: &Func, stats: &CallStats) -> bool {
     } else {
         MAX_CALLEE * super::assume::inline_x()
     };
+    // A small helper returning the same indexed parameter can separate a
+    // producer from its final consumer. Expose that flow to the slot checker.
+    let limit = if direct_only && ncalls == 1 && limit < MAX_CALLEE_LOOP
+        && size(f) > limit && size(f) <= MAX_CALLEE_LOOP
+        && caller.blocks.iter().flat_map(|b| &b.insts).any(|i| match &i.op {
+            Op::CallDirect(_, args) => args.contains(&s.dst),
+            Op::GetElem(o, _) | Op::GetProp(o, _) => *o == s.dst,
+            _ => false,
+        })
+        && f.blocks.iter().any(|b| matches!(b.term, Term::Return(v) if matches!(op_of(f, v), Some(Op::Param(_)))
+            && f.blocks.iter().flat_map(|q| &q.insts).any(|i| matches!(i.op, Op::SetElem(o, ..) if o == v)))) {
+        MAX_CALLEE_LOOP
+    } else { limit };
     // AGO heat (src/heat.rs): a hinted hot caller takes twice the copies, a hinted cold one or a hinted cold callee only
     // the smallest (accessors)
     let limit = super::heat::inline_limit(caller.id, f.id, limit);

@@ -2278,6 +2278,12 @@ impl<'a> Lower<'a> {
                 if *eq { r } else { let one = b_one(b); b.bxor(r, one) }
             }
             OOp::ToNumPrim(a) => self.call_typed(b, "tsn2p_tonum", &[*a], Some(LTy::F64))?,
+            OOp::MathFn("tsn2_canon", a) => {
+                let x = self.v(*a)?;
+                let valid = b.fcmp(FloatCC::Eq, x, x);
+                let nan = b.f64const(f64::NAN);
+                b.select(valid, x, nan)
+            }
             OOp::MathFn(f, a) => self.call_typed(b, f, &[*a], Some(dty))?,
             OOp::MathFn2(f, x, y) => self.call_typed(b, f, &[*x, *y], Some(dty))?,
             OOp::Cat(vs) => match vs.len() {

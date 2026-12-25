@@ -620,6 +620,10 @@ pub enum IPred {
     SrNew,
     /// [[Get]]/[[Set]] of key slot n of a scalar-replaced object
     SrField(u32),
+    /// A checked, frame-local aggregate and the only operations that may consume it.
+    TempNew(crate::mir_temps::Kind, u32),
+    TempSlot(u32),
+    TempTest(bool),
     /// `a + b`, `a < b` (`<=`, `>`, `>=`) whose operands are proven primitives that are neither strings nor BigInts (numbers,
     /// booleans, undefined, null): the operation is numeric on ToNumber of each operand, which runs no code
     NumPrim,

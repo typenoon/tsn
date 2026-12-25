@@ -50,6 +50,7 @@ pub mod mir_capval;
 pub mod mir_cells;
 pub mod mir_emptyobj;
 pub mod mir_escape;
+pub mod mir_temps;
 pub mod mir_modssa;
 pub mod mir_yieldstar;
 pub mod modeval;

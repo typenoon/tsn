@@ -22,6 +22,8 @@ pub struct Opts {
     pub include_deps: bool,
     /// Analyze the entry as a library called through the generated C ABI.
     pub staticlib: bool,
+    /// Include decisions of the temporary-storage checker.
+    pub temps: bool,
     /// ANSI color in human output.
     pub color: bool,
     /// Target `<entry.ts | tsconfig.json | dir>`.
@@ -34,12 +36,13 @@ pub enum ParseResult {
 }
 
 pub const USAGE: &str = "\
-usage: tsn audit [--staticlib] [--format json|human] [--top N] [--all] [--include-deps] [--color auto|always|never] <entry.ts | tsconfig.json | dir>
+usage: tsn audit [--staticlib] [--temps] [--format json|human] [--top N] [--all] [--include-deps] [--color auto|always|never] <entry.ts | tsconfig.json | dir>
 
 Analyze compiled MIR/LIR/specialization facts (without invoking gcc) and report ranked,
 actionable type-divergence and deoptimization diagnostics.
 
 Options:
+  --temps                Explain checked local slots and rejected temporary objects
   --staticlib            Analyze a .ts or .mts entry with its C ABI exports as roots
   --format json|human    Output format (default: human)
   --top N                Show at most N ranked findings; 0 = all (default: 30)
@@ -56,6 +59,7 @@ impl Opts {
         let mut top: usize = 30;
         let mut include_deps = false;
         let mut staticlib = false;
+        let mut temps = false;
         let mut color: Option<bool> = None;
         let mut target: Option<String> = None;
 
@@ -67,6 +71,11 @@ impl Opts {
             }
             if a == "--all" {
                 top = 0;
+                i += 1;
+                continue;
+            }
+            if a == "--temps" {
+                temps = true;
                 i += 1;
                 continue;
             }
@@ -142,7 +151,7 @@ impl Opts {
         }
         let tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
         let color = color.unwrap_or(tty && std::env::var_os("NO_COLOR").is_none()) && format == Format::Human;
-        Ok(ParseResult::Run(Opts { format, top, include_deps, staticlib, color, target }))
+        Ok(ParseResult::Run(Opts { format, top, include_deps, staticlib, temps, color, target }))
     }
 }
 
@@ -830,6 +839,7 @@ pub fn analyze(mods: &[hir::Module], lir: &AuditLir, project_root: &str, opts: &
     // audit the specialized clone (the actual hot path) rather than the cold generic fallback body.
     let cloned_origs: FxHashSet<DeclId> = lir.funcs.iter().filter_map(|af| af.clone_of).collect();
 
+    let mut decisions = Vec::new();
     for af in &lir.funcs {
         if af.clone_of.is_none() && cloned_origs.contains(&af.lir.id) {
             continue;
@@ -842,10 +852,35 @@ pub fn analyze(mods: &[hir::Module], lir: &AuditLir, project_root: &str, opts: &
         if is_dead_func(&af.lir) {
             continue;
         }
+        if opts.temps && let Some(notes) = lir.temps.get(&af.lir.id) {
+            for note in notes {
+                let f = &af.lir;
+                let (source, row, column, _) = resolve_loc(f, note.site, mod_path);
+                let (file, line, col, _) = resolve_loc(f, note.at, mod_path);
+                if should_skip_path(source, opts.include_deps) || should_skip_path(file, opts.include_deps) { continue; }
+                let object = format!("{:?} at {}:{row}:{column}", note.kind, format_path(source, project_root));
+                let (category, message, why, suggestion) = match note.reason {
+                    Some(reason) => ("temp-retained", format!("Kept {object} in `{}`", f.name), reason,
+                        "Keep the allocation when identity or sharing matters. Only direct, fixed, in-bounds slot uses qualify."),
+                    None => ("temp-elided", format!("Replaced {object} with local slots in `{}`", f.name),
+                        "All reference uses were checked after inlining. Every slot is initialized on each execution.",
+                        "No source change needed."),
+                };
+                decisions.push(Finding {
+                    code: "TSNP005", category, file: format_path(file, project_root), line, col,
+                    function: f.name.clone(), ir_op: format!("{:?}", note.kind), message,
+                    why: why.into(), suggestion: suggestion.into(), count: 1,
+                    in_loop: note.depth > 0, loop_depth: note.depth, loop_callee: f.loop_callee,
+                    abs_path: (!file.starts_with("tsn:/")).then(|| file.to_string()),
+                });
+            }
+        }
         summary.functions += 1;
         audit_func(af, mod_path, project_root, opts, &mut summary, &mut acc);
     }
 
+    // Distinct inlined copies can lead to different decisions on one source line.
+    acc.findings.extend(decisions);
     let mut ranked = acc.into_ranked();
     let total_findings = ranked.len();
     let omitted = if opts.top > 0 && ranked.len() > opts.top {
@@ -1469,7 +1504,7 @@ mod tests {
     }
 
     fn default_opts() -> Opts {
-        Opts { format: Format::Human, top: 30, include_deps: false, staticlib: false, color: false, target: "app.ts".into() }
+        Opts { format: Format::Human, top: 30, include_deps: false, staticlib: false, temps: false, color: false, target: "app.ts".into() }
     }
 
     fn mk_mod(path: &str) -> hir::Module {
@@ -1557,7 +1592,7 @@ mod tests {
             vec![mk_loc(10, "/proj/a.ts", 1, 1), mk_loc(20, "/proj/a.ts", 4, 12), mk_loc(30, "/proj/a.ts", 5, 12), mk_loc(40, "/proj/a.ts", 6, 12)],
         );
         let mods = vec![mk_mod("/proj/a.ts")];
-        let lir = AuditLir { funcs: vec![AuditFunc { lir: f, strs, module: 0, clone_of: None }], hinted_clones: 0, rcon_stats: BudgetStats::default() };
+        let lir = AuditLir { temps: Default::default(), funcs: vec![AuditFunc { lir: f, strs, module: 0, clone_of: None }], hinted_clones: 0, rcon_stats: BudgetStats::default() };
         let rep = analyze(&mods, &lir, "/proj", &default_opts());
         assert_eq!(rep.summary.boxed_arith_in_loops, 1);
         assert_eq!(rep.summary.float_in_int_loops, 0);
@@ -1608,7 +1643,7 @@ mod tests {
             ],
         );
         let mods = vec![mk_mod("/proj/loop.ts")];
-        let lir = AuditLir { funcs: vec![AuditFunc { lir: f, strs: Strings::default(), module: 0, clone_of: None }], hinted_clones: 0, rcon_stats: BudgetStats::default() };
+        let lir = AuditLir { temps: Default::default(), funcs: vec![AuditFunc { lir: f, strs: Strings::default(), module: 0, clone_of: None }], hinted_clones: 0, rcon_stats: BudgetStats::default() };
         let rep = analyze(&mods, &lir, "/proj", &default_opts());
         assert_eq!(rep.summary.float_in_int_loops, 2);
         assert_eq!(rep.findings.len(), 2);
@@ -1638,6 +1673,7 @@ mod tests {
         );
         let mods = vec![mk_mod("/proj/m.ts")];
         let lir = AuditLir {
+            temps: Default::default(),
             funcs: vec![
                 AuditFunc { lir: orig, strs: s_orig, module: 0, clone_of: None },
                 AuditFunc { lir: clone, strs: Strings::default(), module: 0, clone_of: Some(DeclId(10)) },
@@ -1656,6 +1692,7 @@ mod tests {
     fn reports_budget_cap_and_valid_json() {
         let mods = vec![mk_mod("/proj/app.ts")];
         let lir = AuditLir {
+            temps: Default::default(),
             funcs: vec![],
             hinted_clones: 12,
             rcon_stats: BudgetStats {
@@ -1699,7 +1736,7 @@ mod tests {
         assert_eq!(std::fs::canonicalize(found.unwrap()).unwrap(), std::fs::canonicalize(&ts_file).unwrap());
 
         let mods = vec![mk_mod(&js_file.to_string_lossy())];
-        let lir = AuditLir { funcs: vec![], hinted_clones: 0, rcon_stats: BudgetStats::default() };
+        let lir = AuditLir { temps: Default::default(), funcs: vec![], hinted_clones: 0, rcon_stats: BudgetStats::default() };
         let rep = analyze(&mods, &lir, &tmp.to_string_lossy(), &default_opts());
         assert_eq!(rep.summary.erased_js_files, 1);
         assert_eq!(rep.findings.len(), 1);
@@ -1745,7 +1782,7 @@ mod tests {
             ],
         );
         let mods = vec![mk_mod("/proj/k.ts")];
-        let lir = AuditLir { funcs: vec![AuditFunc { lir: f, strs, module: 0, clone_of: None }], hinted_clones: 0, rcon_stats: BudgetStats::default() };
+        let lir = AuditLir { temps: Default::default(), funcs: vec![AuditFunc { lir: f, strs, module: 0, clone_of: None }], hinted_clones: 0, rcon_stats: BudgetStats::default() };
         let rep = analyze(&mods, &lir, "/proj", &default_opts());
         assert_eq!(rep.summary.dynamic_elem_in_loops, 2); // GetElemV + GetIC(.length)
         assert_eq!(rep.summary.generic_prop_ops, 0);      // loop .length not double-counted
@@ -1790,7 +1827,7 @@ mod tests {
             ],
         );
         let mods = vec![mk_mod("/proj/p.ts")];
-        let lir = AuditLir { funcs: vec![AuditFunc { lir: f, strs, module: 0, clone_of: None }], hinted_clones: 0, rcon_stats: BudgetStats::default() };
+        let lir = AuditLir { temps: Default::default(), funcs: vec![AuditFunc { lir: f, strs, module: 0, clone_of: None }], hinted_clones: 0, rcon_stats: BudgetStats::default() };
         let rep = analyze(&mods, &lir, "/proj", &default_opts());
         assert_eq!(rep.summary.dynamic_elem_in_loops, 1);
         assert_eq!(rep.summary.generic_prop_ops, 1);
