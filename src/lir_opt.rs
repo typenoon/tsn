@@ -579,6 +579,8 @@ pub struct State {
     pub(super) lits: super::lir_lit::Plan,
     /// method loads that emit nothing (lir_mload.rs)
     pub(super) mload: FxHashSet<mir::ValId>,
+    /// Pinned global loads a specialized call no longer reads. Other uses may still need the receiver.
+    pub(super) unused_pins: FxHashSet<LVal>,
     /// `Object.keys(x)` (GNative) whose one use is its `.length`: the count of the keys, no array (tsn2_keys_count); the
     /// length read's MIR value → the count's LIR value once lowered
     keys_len: FxHashSet<mir::ValId>,
@@ -951,9 +953,10 @@ pub(super) fn conv(s: &mut Sp, l: LVal, want: LTy) -> LVal {
 fn to_rep(s: &mut Sp, v: mir::ValId, want: LTy) -> LVal {
     let l = s.map[v as usize];
     if s.ty_of(l) == LTy::V && want != LTy::V && rep(s, v) != Rep::V {
+        // This use may be conditional. Only an unbox at the definition (after)
+        // can replace the original mapping for all uses, including other paths.
         let r = rep_lty(rep(s, v));
         let u = push(s, r, OOp::Unbox(r, l));
-        s.map[v as usize] = u; // later uses see the unboxed value
         return s.conv(u, want);
     }
     s.conv(l, want)
@@ -1936,6 +1939,26 @@ pub(super) fn inst(s: &mut Sp, i: &mir::Inst) -> bool {
             let l = push(s, LTy::I64, OOp::Raw("tsn2_keys_count($0)".into(), vec![x], false));
             set(s, i.dst, l);
             s.opt.keys_n.insert(i.dst, l);
+            true
+        }
+        // Fixed Number.isFinite and Number.isNaN on a proven number need neither a tagged call nor an exception edge.
+        // Leave Number.isInteger on the NUM_FAST CallNative path so both backends keep their inline integer tests.
+        (Op::CallMethod(o, _, args, _), Some(IPred::GNative(f @ ("tsn2_number_isfinite" | "tsn2_number_isnan"))))
+            if args.len() == 1 && numeric(rep(s, args[0])) =>
+        {
+            if pred.insts.get(o) == Some(&IPred::GPin) {
+                s.opt.unused_pins.insert(s.map[*o as usize]);
+            }
+            let x = to_rep(s, args[0], LTy::F64);
+            let test = if *f == "tsn2_number_isnan" {
+                LOp::F64Cmp(BinOp::StrictNe, x, x)
+            } else {
+                let diff = s.push(LTy::F64, LOp::F64Bin(BinOp::Sub, x, x));
+                let zero = s.push(LTy::F64, LOp::ConstF64(0.0));
+                LOp::F64Cmp(BinOp::StrictEq, diff, zero)
+            };
+            let l = s.push(LTy::Bool, test);
+            set(s, i.dst, l);
             true
         }
         (Op::CallMethod(o, _, args, _), Some(IPred::GNative(f))) => {
@@ -3349,6 +3372,106 @@ pub(super) fn try_verified_rewrite(s: &mut Sp, t: LTy, op: &LOp) -> Option<LVal>
     let r = super::lir_opt_verified::try_rewrite(&mut ctx, op)?;
     debug_assert_eq!(s.ty_of(r), t, "verified rewrite preserved LTy");
     Some(r)
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::*;
+    use crate::hir::{FnKind, HTy};
+    use crate::lir::{LExc, LFunc, Strings};
+    use crate::mir::{Block, Exc, Func, Inst, MTy, Term};
+    use crate::predict::FuncPred;
+
+    fn lower(name: &str, native: Option<&'static str>, arg: Rep, keep_receiver: bool) -> LFunc {
+        let inst = |dst, op, exc| Inst { dst, op, exc, hint: HTy::Other, src: 0 };
+        let insts = vec![
+            inst(0, Op::Param(0), Exc::None),
+            inst(1, Op::Global("Number".into()), Exc::Ret),
+            inst(2, Op::CallMethod(1, name.into(), vec![0], None), Exc::Ret),
+        ];
+        let m = Func {
+            id: DeclId(1), name: String::new(), nparams: 1, tys: vec![MTy::V; 3],
+            blocks: vec![Block { params: vec![], insts, term: Term::Return(if keep_receiver { 1 } else { 2 }) }],
+            is_init: false, kind: FnKind::Arrow, rest: false, inst_hint: 0, length: 1, ncaptures: 0, gk: Default::default(), locs: vec![],
+        };
+        let mut p = FuncPred::none(&m);
+        p.sig.params[0] = arg;
+        p.reps[0] = arg;
+        p.insts.insert(1, IPred::GPin);
+        if let Some(f) = native {
+            p.insts.insert(2, IPred::GNative(f));
+            p.reps[2] = Rep::Bool;
+            if !keep_receiver { p.sig.ret = Rep::Bool; }
+        }
+        let l = crate::lir::specialize(&m, &mut Strings::default(), &p, &Default::default());
+        crate::lir_verify::check(&l).unwrap();
+        l
+    }
+
+    #[test]
+    fn fixed_number_predicates_are_unboxed_only_for_numbers() {
+        for (name, f) in [("isFinite", "tsn2_number_isfinite"), ("isNaN", "tsn2_number_isnan")] {
+            for arg in [Rep::F64, Rep::I32, Rep::I64] {
+                let l = lower(name, Some(f), arg, false);
+                let ops = &l.blocks[0].insts;
+                assert!(ops.iter().all(|i| matches!(i.exc, LExc::None) && l.tys[i.dst as usize] != LTy::V));
+                assert!(matches!(ops.last().unwrap().op, LOp::F64Cmp(..)));
+            }
+            for arg in [Rep::V, Rep::Bool] {
+                let l = lower(name, Some(f), arg, false);
+                assert!(l.blocks[0].insts.iter().any(|i| matches!(i.op, LOp::Opt(OOp::CallNative(..)))));
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_unbox_does_not_replace_a_value_at_the_join() {
+        let inst = |dst, op| Inst { dst, op, exc: Exc::None, hint: HTy::Other, src: 0 };
+        let slot = DeclId(2);
+        // The module slot is boxed, but the value at this load is a known integer.
+        let m = Func {
+            id: DeclId(1), name: String::new(), nparams: 1, tys: vec![MTy::V; 4],
+            blocks: vec![
+                Block { params: vec![], insts: vec![inst(0, Op::Param(0)), inst(1, Op::LoadModVar(slot))],
+                    term: Term::Branch(0, 1, vec![], 2, vec![]) },
+                Block { params: vec![], insts: vec![inst(2, Op::Global("Number".into())),
+                    inst(3, Op::CallMethod(2, "isFinite".into(), vec![1], None))], term: Term::Jump(2, vec![]) },
+                Block { params: vec![], insts: vec![], term: Term::Return(1) },
+            ],
+            is_init: false, kind: FnKind::Arrow, rest: false, inst_hint: 0, length: 1, ncaptures: 0, gk: Default::default(), locs: vec![],
+        };
+        let mut p = FuncPred::none(&m);
+        p.sig.params[0] = Rep::Bool;
+        p.reps[0] = Rep::Bool;
+        p.mods.insert(slot, Rep::V);
+        p.reps[1] = Rep::I32;
+        p.reps[3] = Rep::Bool;
+        p.insts.insert(2, IPred::GPin);
+        p.insts.insert(3, IPred::GNative("tsn2_number_isfinite"));
+        let l = crate::lir::specialize(&m, &mut Strings::default(), &p, &Default::default());
+        crate::lir_verify::check(&l).unwrap();
+        let load = l.blocks[0].insts.iter().find(|i| matches!(i.op, LOp::LoadMod(d) if d == slot)).unwrap().dst;
+        assert!(l.blocks[1].insts.iter().any(|i| matches!(i.op, LOp::Opt(OOp::Unbox(LTy::I32, v)) if v == load)));
+        assert!(matches!(l.blocks[2].term, crate::lir::LTerm::Return(v) if v == load));
+    }
+
+    #[test]
+    fn number_is_integer_keeps_inline_native_path() {
+        for arg in [Rep::F64, Rep::I32, Rep::I64] {
+            let l = lower("isInteger", Some("tsn2_number_isinteger"), arg, false);
+            let ops = &l.blocks[0].insts;
+            assert!(ops.iter().any(|i| matches!(i.op, LOp::Opt(OOp::CallNative("tsn2_number_isinteger", _, _)))));
+            assert!(!ops.iter().any(|i| matches!(i.op, LOp::Opt(OOp::MathFn("tsn2p_trunc", _)))));
+        }
+    }
+
+    #[test]
+    fn number_receiver_and_unproven_method_are_still_read() {
+        let l = lower("isFinite", Some("tsn2_number_isfinite"), Rep::F64, true);
+        assert!(l.blocks[0].insts.iter().any(|i| matches!(&i.op, LOp::Opt(OOp::Raw(s, ..)) if s == "tsn2_gp_Number")));
+        let l = lower("isFinite", None, Rep::F64, false);
+        assert!(l.blocks[0].insts.iter().any(|i| matches!(i.exc, LExc::Ret)));
+    }
 }
 
 #[cfg(test)]

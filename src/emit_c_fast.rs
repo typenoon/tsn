@@ -1325,7 +1325,7 @@ impl<'a> Loop<'a> {
                     && (self.always.contains(&b) || !checked(&i.op) || also.contains(&root) || matches!(i.op, LOp::Opt(OOp::DvGet { .. })))
                     && !arrs.iter().any(|x| x.root == root)
                 {
-                    arrs.push(Arr { root, table: None, num: false, mark: false, frozen: false, ta: Ta::No });
+                    arrs.push(Arr { root, table: None, always: false, num: false, mark: false, frozen: false, ta: Ta::No });
                 }
             }
         }
@@ -1467,6 +1467,8 @@ fn integer_table(f: &LFunc, h: u32, a: LVal, defs: &FxHashMap<LVal, &LOp>) -> Op
 struct Arr {
     table: Option<Vec<i32>>,
     root: Root,
+    /// An element access in an always-executed block may omit its bounds check.
+    always: bool,
     /// read as numbers: the entry checks that every element is one
     num: bool,
     /// booleans / undefined / null are stored: the entry marks it (tsn2_arr_mark_nn), the copy just stores
@@ -1986,19 +1988,15 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
     let arr_of = |arrs: &[Arr], v: LVal| l.root(v).and_then(|r| arrs.iter().position(|a| a.root == r));
     for &b in &l.set {
         for i in &f.blocks[b as usize].insts {
-            if stored(&i.op).is_none()
-                && let Some((a, _)) = access(&i.op)
-                && matches!(i.op, LOp::Opt(OOp::ArrGetIN(..) | OOp::ArrGetDN(..)))
-                && let Some(k) = arr_of(&arrs, a)
-            {
-                arrs[k].num = true;
-            }
-            if let Some(x) = stored(&i.op)
-                && let Some((a, _)) = access(&i.op)
-                && let Some(k) = arr_of(&arrs, a)
-            {
-                arrs[k].mark |= l.always.contains(&b) && l.is_imm(x);
+            let Some((a, _)) = access(&i.op) else { continue };
+            let Some(k) = arr_of(&arrs, a) else { continue };
+            let always = l.always.contains(&b);
+            arrs[k].always |= always;
+            if let Some(x) = stored(&i.op) {
+                arrs[k].mark |= always && l.is_imm(x);
                 arrs[k].frozen |= matches!(i.op, LOp::SetElemV(..));
+            } else if matches!(i.op, LOp::Opt(OOp::ArrGetIN(..) | OOp::ArrGetDN(..))) {
+                arrs[k].num = true;
             }
         }
     }
@@ -2238,7 +2236,8 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
         let arr = format!("{{ TsnArr2 *A_ = (TsnArr2 *)tsn2_o({x}); if (__builtin_expect(!tsn2_arr_tagged(A_){num}, 0)) goto {miss};{mark} E{g}_{k} = tsn2_arr_buf(A_); N{g}_{k} = A_->len; }}");
         let len: String = len_sites.iter().filter(|s| s.0 == k).map(|(_, n)| format!(" || !tsn2p_talen_hit({x}, pic{})", site(f, *n))).collect();
         let blen: String = blen_sites.iter().filter(|s| s.0 == k).map(|(_, n)| format!(" || !tsn2p_blen_hit({x}, pic{})", site(f, *n))).collect();
-        let ta = format!("TsnTA2 *T_ = tsn2_ta({x}); if (__builtin_expect(T_->len > UINT32_MAX{len}{blen}, 0)) goto {miss}; P{g}_{k} = tsn2_ta_ptr(T_); N{g}_{k} = (uint32_t)T_->len;");
+        // An empty (possibly detached) view has no accessible element. Don't form a pointer from a null buffer.
+        let ta = format!("TsnTA2 *T_ = tsn2_ta({x}); if (__builtin_expect(T_->len > UINT32_MAX{len}{blen}, 0)) goto {miss}; P{g}_{k} = T_->len ? tsn2_ta_ptr(T_) : NULL; N{g}_{k} = (uint32_t)T_->len;");
         match a.ta {
             Ta::No => {
                 let _ = writeln!(o, "  if (__builtin_expect(!tsn2_isarr({x}), 0)) goto {miss};\n  {arr}");
@@ -2257,7 +2256,17 @@ fn emit(p: &mut Plan, l: &mut Loop, fr: &emit_gc::Frame, strs: &Strings, sw: &sw
             }
             Ta::Kind(ek) => {
                 let _ = writeln!(p.decls, "  uint8_t *P{g}_{k};");
+                // A skipped optional view need not reject the whole integer copy.
+                // With no hoisted length and no unchecked element access, a zero
+                // bound makes the first actual use resume at that instruction.
+                let optional = mode == CopyMode::Ints && matches!(ek, 7 | 8) && !a.always && len.is_empty() && blen.is_empty();
+                if optional {
+                    let _ = writeln!(o, "  if (tsn2_nullish({x})) {{ N{g}_{k} = 0; P{g}_{k} = NULL; }} else {{");
+                }
                 let _ = writeln!(o, "  if (__builtin_expect(!tsn2p_is_ta({x}, {ek}), 0)) goto {miss};\n  {{ {ta} }}");
+                if optional {
+                    let _ = writeln!(o, "  }}");
+                }
             }
             Ta::Dv => {
                 let _ = writeln!(p.decls, "  uint8_t *P{g}_{k};");
@@ -3246,6 +3255,37 @@ mod tests {
             rest_local: false, inst_hint: 0, length: 2, ptys: vec![LTy::V, LTy::I64], rty: LTy::V,
             locals: vec![], shapes: vec![], mods: vec![], hint: None, rcon: None, gk: Default::default(), locs: vec![],
         }
+    }
+
+    #[test]
+    fn integer_copy_hoists_conditional_float_views_only_with_a_guard() {
+        use LTy::{Bool, F64, I64, V};
+        let mut f = field_loop(vec![], false);
+        f.ptys.push(V);
+        f.nparams = 3;
+        f.tys = vec![V, I64, V, F64, F64, Bool, F64, V];
+        let inst = |dst, op| LInst { dst, op, exc: LExc::None, src: 0 };
+        f.blocks = vec![
+            LBlock { params: vec![], insts: (0..3).map(|v| inst(v, LOp::Param(v))).collect(), term: LTerm::Jump(1, vec![]) },
+            LBlock { params: vec![], insts: vec![
+                inst(3, LOp::Opt(OOp::TaGet(0, 1, 6, 1))), inst(4, LOp::ConstF64(0.0)),
+                inst(5, LOp::F64Cmp(BinOp::Lt, 3, 4)),
+            ], term: LTerm::Branch(5, 1, vec![], 2, vec![]) },
+            LBlock { params: vec![], insts: vec![
+                inst(6, LOp::Opt(OOp::TaGet(2, 3, 7, 1))), inst(7, LOp::Opt(OOp::TaSet(2, 3, 6, 7))),
+            ], term: LTerm::Jump(1, vec![]) },
+        ];
+        let emit = |f: &LFunc| plan(f, &emit_gc::frame(f), &Strings::default(), &switch::Switches::new(f)).text;
+        let code = emit(&f);
+        let (entry, body) = code.split_once("f1i_1:;").unwrap();
+        assert!(entry.contains("if (tsn2_nullish(v2)) { N1i_1 = 0; P1i_1 = NULL; } else {"));
+        assert!(!entry.contains("tsn2_nullish(v0)"));
+        assert!(entry.contains("!tsn2p_is_ta(v2, 7), 0)) goto p1g"));
+        assert!(entry.contains("T_->len ? tsn2_ta_ptr(T_) : NULL"));
+        assert!(body.contains("tsn2p_tast(P1i_1, J1i_3, 7,"));
+        assert!(body.contains(">= N1i_1"));
+        f.blocks[1].insts[0].op = LOp::Opt(OOp::TaGet(0, 1, 8, 1));
+        assert!(!emit(&f).contains("f1i_1:;")); // no integer array
     }
 
     #[test]
