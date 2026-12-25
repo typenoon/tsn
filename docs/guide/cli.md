@@ -127,9 +127,39 @@ This pass considers small dense numeric arrays, numeric record literals and
 built-in Float32Array and Float64Array allocations with constant lengths.
 It handles up to eight slots per object and 32 per function. Keys must name
 existing, fixed slots. The checker declines to replace a reference that can
-escape through a closure, exception, unexamined call or control-flow argument.
+escape through a closure, exception, unexamined call or unchecked control-flow argument.
 It infers lifetimes from visible code. A host type signature provides no
 borrowing guarantee, and this pass does not remove `subarray` views.
+
+A numeric array can also use its own `length` and fixed keys such as
+`"1"`. Writing the length or accessing `"01"` prevents replacement.
+
+The checker also recognizes an optional record returned by a helper:
+
+```ts
+function parse(s: string) {
+  if (!s) return null;
+  return { text: s, width: s.length };
+}
+export function display(s: string) {
+  const part = parse(s);
+  if (!part) return "-";
+  const { text, width } = part;
+  return width + ":" + text;
+}
+```
+
+The allocation can disappear after inlining if every field read requires
+the guard to succeed. Its fields can contain strings or references. The
+checker rejects an observable record identity, a write to the record, a
+second producer or an unguarded read. The fields retain their original
+identity. A reference obtained from a field may outlive the wrapper.
+
+On the C backend, a dense literal such as `for (const x of [a, b])`
+can occupy frame storage alongside its iterator. Audit reports this as
+`IterArray`. The iterator must be local and the prototype must be intact.
+This decision is made after the MIR scalar site count printed by
+`TSN_V2_STATS=1`. See [guarded lifetimes](../../tools/fv/guarded.md).
 
 Only candidates considered by this pass have a decision. Other optimizations
 can already have removed a site. Inlined copies can have different outcomes.

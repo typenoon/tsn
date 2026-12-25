@@ -264,7 +264,7 @@ const catalog: Entry[] = [
   {
     code: "TSNP005",
     title: "temporary storage decision",
-    documentation: "## TSNP005 — temporary storage decision\n`tsn audit --temps --all` reports how the compiler handled a small numeric object after inlining. A `temp-elided` finding means that the checker accounted for every use and the compiler replaced the allocation with private local slots.\nFor `temp-retained`, inspect the indicated use and the allocation named in the message. An alias, a view, an unknown call or a variable index can prevent replacement. Keep the allocation when another operation needs the original object. Use a runtime measurement to see how often the code executes.\n",
+    documentation: "## TSNP005 — temporary storage decision\n`tsn audit --temps --all` reports how the compiler handled a small temporary after inlining. This includes guarded optional records and, on the C backend, arrays consumed by a local iterator. A `temp-elided` finding means that the checker accounted for every use and the compiler replaced the heap allocation with private frame storage.\nFor `temp-retained`, inspect the indicated use and the allocation named in the message. An alias, a view, an unknown call or a variable index can prevent replacement. Keep the allocation when another operation needs the original object. Use a runtime measurement to see how often the code executes.\n",
   },
   {
     code: "TSNP101",

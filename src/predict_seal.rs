@@ -50,8 +50,8 @@ pub struct Patch {
 static TABLE: Mutex<Vec<Patch>> = Mutex::new(Vec::new());
 
 /// the exception table of the program (driver.rs, before the solve): read by the solve and by main's emission
-pub fn set_table(funcs: &[mir::Func]) {
-    *TABLE.lock().unwrap() = collect(funcs);
+pub fn set_table(funcs: &[mir::Func], mods: &[crate::hir::Module]) {
+    *TABLE.lock().unwrap() = collect(funcs, mods);
 }
 /// the run-time exception table (rt/tsn2_closed.h): "=X.k" (a [[Set]], a new key, a delete) / "dX.k" (also a definition)
 pub fn table() -> Vec<String> {
@@ -83,7 +83,33 @@ pub fn keys() -> Keys {
     }
 }
 
-fn collect(funcs: &[mir::Func]) -> Vec<Patch> {
+// A source-level built-in like Float32Array can lower to LoadModVar
+// instead of Global. A patch of its prototype must still invalidate the
+// inherited-key facts, including for fresh instances that never escape.
+// Use the defining module and the actual class binding, never a user's
+// spelling. This only broadens the set of detected patches.
+fn bytes_classes(funcs: &[mir::Func], mods: &[crate::hir::Module]) -> FxHashMap<DeclId, String> {
+    let mut names = FxHashMap::default();
+    let Some(m) = mods.iter().find(|m| m.url == "tsn:/lib/node/internal/bytes.ts") else { return names };
+    let id = crate::hir::init_id(&m.path);
+    let Some(init) = funcs.iter().find(|f| f.id == id) else { return names };
+    let defs: FxHashMap<_, _> = init.blocks.iter().flat_map(|b| &b.insts).map(|i| (i.dst, &i.op)).collect();
+    for op in defs.values() {
+        let Op::StoreModVar(d, class) = op else { continue };
+        let Some(Op::Class(mir::ClassOp::MakeClass { .. }, args)) = defs.get(class) else { continue };
+        let Some(Op::MakeClosure(ctor, _)) = args.first().and_then(|v| defs.get(v)) else { continue };
+        let Some(c) = funcs.iter().find(|f| f.id == *ctor) else { continue };
+        if let Some(&(global, _, _)) = crate::nodelib::GLOBALS.iter()
+            .find(|&&(_, module, export)| module == "internal/bytes" && export == c.name.as_str())
+        {
+            names.insert(*d, global.to_owned());
+        }
+    }
+    names
+}
+
+fn collect(funcs: &[mir::Func], mods: &[crate::hir::Module]) -> Vec<Patch> {
+    let classes = bytes_classes(funcs, mods);
     let mut out: Vec<Patch> = Vec::new();
     let dbg = std::env::var_os("TSN_V2_SEAL_OUT").is_some();
     for f in funcs {
@@ -95,6 +121,7 @@ fn collect(funcs: &[mir::Func]) -> Vec<Patch> {
                 Op::Global(n) => Some(n.clone()),
                 Op::GetProp(g, p) if p == "prototype" => match defs.get(g)? {
                     Op::Global(n) => Some(format!("{n}.prototype")),
+                    Op::LoadModVar(d) if !lib => classes.get(d).map(|n| format!("{n}.prototype")),
                     _ => None,
                 },
                 _ => None,
@@ -219,7 +246,7 @@ impl G<'_> {
     pub(super) fn seal_keeps(&self, ki: u32) -> bool {
         match ki {
             INH_GLOBAL => true,
-            INH_DEF_TA | INH_TW_OBJ => true,
+            INH_DEF_TA | INH_TW_OBJ | INH_TA_PROTO => true,
             INH_ACC => !self.seal_keys.acc.is_empty(),
             INH_NUM => self.seal_keys.proto.iter().any(|k| num_text(k)),
             _ if ki >= INH_GALL || ki & INH_GOBJ_BIT != 0 => false,

@@ -57,14 +57,22 @@ pub(super) fn accept(f: &Func, p: &FuncPred, bindings: &Builtins, plan: &Plan) -
                 if !matches!((&i.op, value), (Op::Truthy(_), true) | (Op::IsNullish(_), false)) { return false; }
                 continue;
             }
+            if let IPred::TempLength(n) = replacement {
+                if plan.kind != Kind::Array || *n as usize != plan.len
+                    || !matches!(&i.op, Op::GetProp(o, k) if *o == v && k == "length") {
+                    return false;
+                }
+                continue;
+            }
             let IPred::TempSlot(slot) = *replacement else { return false };
             if slot as usize >= plan.len { return false; }
             let key = fields.map(|ks| &ks[slot as usize]);
+            let named = |k: &String| key == Some(k) || (plan.kind == Kind::Array && *k == slot.to_string());
             let (o, exact) = match &i.op {
-                Op::GetProp(o, k) | Op::SetProp(o, k, _) => (o, key == Some(k)),
+                Op::GetProp(o, k) | Op::SetProp(o, k, _) => (o, named(k)),
                 Op::GetElem(o, k) | Op::SetElem(o, k, _) => (o, match definition(*k) {
                     Some(Op::Const(Const::Num(n))) => key.is_none() && *n == slot as f64,
-                    Some(Op::Const(Const::Str(k))) => key == Some(k),
+                    Some(Op::Const(Const::Str(k))) => named(k),
                     _ => false,
                 }),
                 _ => return false,

@@ -103,7 +103,9 @@ fn inlinable(f: &Func, s: &Site, caller: &Func, stats: &CallStats) -> bool {
     let ncalls = stats.direct_calls[s.callee as usize];
     let limit = if s.higher_order(caller) {
         MAX_CALLEE_HO
-    } else if returns_literal(f) {
+    } else if returns_literal(f) || (direct_only && ncalls == 1 && size(f) <= MAX_CALLEE_LIT
+        && caller.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::Truthy(x) | Op::IsNullish(x) if x == s.dst))
+        && returns_optional_record(f)) {
         MAX_CALLEE_LIT
     } else if in_loop && direct_only && ncalls == 1 {
         MAX_CALLEE_SINGLE_LOOP
@@ -136,6 +138,23 @@ fn inlinable(f: &Func, s: &Site, caller: &Func, stats: &CallStats) -> bool {
         && size(f) <= limit
         && f.blocks.iter().all(|b| !matches!(b.term, Term::Yield { .. } | Term::Await { .. }))
         && predict::cond_wrap_of(f).is_none()
+}
+
+/// Expose a private helper's optional record to the checked local-slot pass.
+/// The inlining decision stays the same when slot replacement is disabled.
+fn returns_optional_record(f: &Func) -> bool {
+    let mut literal = false;
+    let mut absent = false;
+    for b in &f.blocks {
+        if let Term::Return(v) = b.term {
+            match b.insts.last().filter(|i| i.dst == v).map(|i| &i.op) {
+                Some(Op::NewObj(ks, _)) if (1..=8).contains(&ks.len()) => literal = true,
+                Some(Op::Const(Const::Null | Const::Undef)) => absent = true,
+                _ => return false,
+            }
+        }
+    }
+    literal && absent
 }
 
 /// Every `return` of `f` returns an object literal made in `f` (the record-returning functions scalar replacement wants).

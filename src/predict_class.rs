@@ -1039,6 +1039,12 @@ pub(super) fn get_site(g: &mut G, s: u32, k: &str) -> Option<AV> {
     if g.opts.seal {
         let is_ta = g.cls.ta_elems.contains_key(&s);
         let is_dv = g.cls.dv_sites.contains(&s);
+        // The prototype may acquire an arbitrary getter via user code.
+        // Assume neither a numeric result nor an effect-free access.
+        if is_ta && k == "length" && !g.read(NK::Inh(INH_TA_PROTO)).is_empty() {
+            g.escape(&AV::site(s));
+            return Some(AV::top());
+        }
         let fast_val = if (is_ta && matches!(k, "length" | "byteLength" | "byteOffset"))
             || (is_dv && matches!(k, "byteLength" | "byteOffset"))
         {
@@ -1099,6 +1105,7 @@ pub(super) fn ta_len_intact(g: &G, a: &AV) -> bool {
         return false;
     }
     let emp = |nk: NK| g.nid.get(&nk).is_none_or(|&n| g.nodes[n as usize].is_empty());
+    if !emp(NK::Inh(INH_TA_PROTO)) { return false; }
     let ki = match g.key_ix.get("length") {
         Some(&ki) => ki,
         None => {

@@ -395,7 +395,7 @@ After:  `function area(s: Circle) { return s.area(); }`
 **Why:** cost class "dynamic value" for every access through the view.
 **Rewrite:** decode a fresh value instead (`const xs = JSON.parse(text) as T[]`, or a local only used once, `Object.create(null)`, a literal: the copy is then indistinguishable and the typed fast path is used), or copy explicitly (`[...xs]`, `{ ...o }`) when the original does not need to see the writes, or give the source its real type so no decode happens.
 ## TSNP005 — temporary storage decision
-`tsn audit --temps --all` reports how the compiler handled a small numeric object after inlining. A `temp-elided` finding means that the checker accounted for every use and the compiler replaced the allocation with private local slots.
+`tsn audit --temps --all` reports how the compiler handled a small temporary after inlining. This includes guarded optional records and, on the C backend, arrays consumed by a local iterator. A `temp-elided` finding means that the checker accounted for every use and the compiler replaced the heap allocation with private frame storage.
 For `temp-retained`, inspect the indicated use and the allocation named in the message. An alias, a view, an unknown call or a variable index can prevent replacement. Keep the allocation when another operation needs the original object. Use a runtime measurement to see how often the code executes.
 ## TSNP101 — allocation-heavy line
 **What:** many heap allocations at this line (objects, arrays, closures, captured variables, strings, copies made by a library call), measured with their share of the run's time including collector time.

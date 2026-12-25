@@ -10,9 +10,11 @@ use std::collections::BTreeMap;
 
 #[path = "mir_temps_check.rs"]
 mod check;
+#[path = "mir_optional.rs"]
+mod optional;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind { Array, Record, F32, F64 }
+pub enum Kind { Array, Record, F32, F64, OptionalRecord, IterArray }
 
 pub fn on() -> bool {
     !std::env::var("TSN_V2_NO_TEMP").is_ok_and(|v| v == "1")
@@ -91,6 +93,7 @@ fn propose(root: &Inst, kind: Kind, len: usize, defs: &[Option<&Inst>], users: &
     let mut plan = Plan { root: v, kind, len, uses: BTreeMap::new() };
     let key = |k: &str| match &root.op {
         Op::NewObj(keys, _) => keys.iter().position(|x| x == k),
+        Op::NewArr(_) => (0..len).find(|j| j.to_string() == k),
         _ => None,
     };
     let index = |k: ValId| match &defs[k as usize]?.op {
@@ -100,6 +103,11 @@ fn propose(root: &Inst, kind: Kind, len: usize, defs: &[Option<&Inst>], users: &
     };
     let mut reads = 0;
     for &i in users {
+        if kind == Kind::Array && matches!(&i.op, Op::GetProp(o, k) if *o == v && k == "length") {
+            plan.uses.insert(i.dst, IPred::TempLength(len as u32));
+            reads += 1;
+            continue;
+        }
         let (slot, write) = match &i.op {
             Op::GetElem(o, k) if *o == v => (index(*k), None),
             Op::SetElem(o, k, x) if *o == v => (index(*k), Some(*x)),
@@ -145,11 +153,16 @@ pub fn analyze(f: &Func, p: &FuncPred, bindings: &Builtins, report: bool) -> (BT
     if candidates.is_empty() { return (updates, notes); }
     let mut users: FxHashMap<ValId, Vec<&Inst>> = candidates.iter().map(|i| (i.dst, Vec::new())).collect();
     let mut escape = FxHashMap::default();
+    let mut joins = FxHashMap::default();
     for b in &f.blocks {
         for i in &b.insts {
             predict::for_each_operand(&i.op, |v| {
                 if let Some(us) = users.get_mut(&v) { us.push(i); }
             });
+        }
+        if let Term::Jump(t, args) = &b.term && let Some(i) = b.insts.last()
+            && matches!(i.op, Op::NewObj(..)) && let Some(pos) = args.iter().position(|x| *x == i.dst) {
+            joins.insert(i.dst, (*t, pos));
         }
         for (_, args) in mir::edges(b) {
             for a in args { escape.insert(*a, "a control-flow edge can carry the reference to another use"); }
@@ -172,6 +185,27 @@ pub fn analyze(f: &Func, p: &FuncPred, bindings: &Builtins, report: bool) -> (BT
     let mut slots = 0;
     for i in candidates {
         let v = i.dst;
+        if let Op::NewObj(keys, _) = &i.op
+            && (1..=8).contains(&keys.len()) && let Some(&edge) = joins.get(&v)
+            && let Some(result) = optional::propose(f, p, i, keys, &defs, slots, edge)
+        {
+            let reason = match result {
+                Ok(reads) => {
+                    updates.insert(v, IPred::TempPresent(keys.len() as u32));
+                    for (dst, slot) in reads {
+                        updates.insert(dst, IPred::TempRead(v, slot));
+                    }
+                    slots += keys.len();
+                    None
+                }
+                Err(why) => Some(why),
+            };
+            if report {
+                let depth = depths.get(&i.src).copied().unwrap_or_default();
+                notes.push(Note {site: i.src, at: i.src, depth, kind: Kind::OptionalRecord, reason});
+            }
+            continue;
+        }
         let (kind, len) = match &i.op {
             Op::NewArr(xs) if xs.iter().all(|&x| number(p, x)) => (Kind::Array, xs.len()),
             Op::NewObj(keys, xs) if keys.len() == xs.len() && xs.iter().all(|&x| number(p, x)) => (Kind::Record, xs.len()),

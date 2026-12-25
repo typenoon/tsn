@@ -245,3 +245,43 @@ fn kv_pairs(f: &mut LFunc) {
         }
     }
 }
+
+/// A dense literal and the iterator that holds its only reference must
+/// both live in this frame. Run after the iterator allocation budget and
+/// pair folding, so a heap iterator can never retain a stack reference.
+/// The caller has ruled out iterator patches and other stack literals.
+pub fn local_arrays(f: &mut LFunc) {
+    if f.gk != GenKind::None || !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, LOp::NewArr(_))) {
+        return;
+    }
+    // Count *all* uses (including handler arguments) against the permitted
+    // unary operations. No copy of an earlier iterator may survive a loop.
+    let mut total = vec![0usize; f.tys.len()];
+    let mut allowed = vec![0usize; f.tys.len()];
+    for v in super::emit_c::reads(f) {
+        total[v as usize] += 1;
+    }
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let LOp::Rt("tsn2_iter_step" | "tsn2_iter_value" | "tsn2_iter_close" | "tsn2_iter_close_quiet" |
+            "tsn2_iter_next_or_undef", args) = &i.op && let [it] = args.as_slice() {
+            allowed[*it as usize] += 1;
+        }
+    }
+    let mut n = 0;
+    for b in &mut f.blocks {
+        for j in 1..b.insts.len() {
+            let it = b.insts[j].dst as usize;
+            let LOp::Opt(OOp::IterHere(record, "tsn2_get_iterator_at", a)) = b.insts[j].op else { continue };
+            let prev = &mut b.insts[j - 1];
+            let LOp::NewArr(xs) = &prev.op else { continue };
+            if prev.dst != a || !(1..=8).contains(&xs.len()) || total[a as usize] != 1
+                || total[it] == 0 || total[it] != allowed[it] || !matches!(prev.exc, super::lir::LExc::None) {
+                continue;
+            }
+            prev.op = LOp::Opt(OOp::NewArrStk(xs.clone(), a, super::mir_escape::arr_cap(xs.len())));
+            b.insts[j].op = LOp::Opt(OOp::IterHere(record, "tsn2_get_iterator_lit_at", a));
+            n += 1;
+            if n == 2 { return; }
+        }
+    }
+}

@@ -44,6 +44,22 @@ export function loop(x: number): number {
     }
     return n;
 }
+export function guarded(n: number): number {
+    const row = n ? { name: "ok", id: n } : null;
+    if (!row) return -1;
+    return row.name.length + row.id;
+}
+export function dense(n: number): number {
+    const a = [n, n + 4];
+    return a.length + a["1"];
+}
+export function iterate(n: number): number {
+    let v = 0;
+    for (let i=0; i<n; i++) {
+        for (const x of [i, n]) v += x;
+    }
+    return v;
+}
 """
 
 
@@ -64,9 +80,14 @@ def verify(root):
     findings = run(root, "--temps")
     observed = {(f["function"], f["category"], f["line"], f["in_loop"]) for f in findings}
     expected = {("leak", "temp-retained", 5, False), ("dynamic", "temp-retained", 22, False),
-                ("query", "temp-elided", 11, False), ("loop", "temp-elided", 32, True)}
+                ("query", "temp-elided", 11, False), ("loop", "temp-elided", 32, True),
+                ("guarded", "temp-elided", 39, False), ("dense", "temp-elided", 44, False),
+                ("iterate", "temp-elided", 50, True)}
     if observed != expected or len(findings) != len(expected):
         raise ValueError(findings)
+    kinds = {f["function"]: f["ir_op"] for f in findings}
+    if (kinds["guarded"], kinds["dense"], kinds["iterate"]) != ("OptionalRecord", "Array", "IterArray"):
+        raise ValueError(kinds)
     for f in findings:
         if f["function"] == "leak" and ("entry.ts:3:" not in f["message"] or "module variable" not in f["why"]):
             raise ValueError(f)

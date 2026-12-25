@@ -750,6 +750,9 @@ pub(super) fn start(s: &mut Sp) {
         if let IPred::TempNew(_, len) = ip {
             s.opt.sr_base.insert(v, s.out.locals.len() as u32);
             s.out.locals.extend(std::iter::repeat_n(LTy::F64, *len as usize));
+        } else if let IPred::TempPresent(len) = ip {
+            s.opt.sr_base.insert(v, s.out.locals.len() as u32);
+            s.out.locals.extend(std::iter::repeat_n(LTy::V, *len as usize));
         }
     }
     let mut groups: Vec<Vec<mir::ValId>> = Vec::new();
@@ -1042,6 +1045,23 @@ pub(super) fn inst(s: &mut Sp, i: &mir::Inst) -> bool {
     // Certified scalar storage is private to the current invocation. Each
     // execution initializes every slot, including unwritten typed-array zeros.
     match (pred.insts.get(&i.dst), &i.op) {
+        (Some(IPred::TempPresent(_)), Op::NewObj(_, values)) => {
+            let base = s.opt.sr_base[&i.dst];
+            for (j, &v) in values.iter().enumerate() {
+                let x = s.to(v, LTy::V);
+                push(s, LTy::V, OOp::LocalSet(base + j as u32, x));
+            }
+            let present = s.push(LTy::Bool, LOp::ConstBool(true));
+            let boxed = s.conv(present, LTy::V);
+            set(s, i.dst, boxed);
+            return true;
+        }
+        (Some(IPred::TempRead(root, slot)), Op::GetProp(..)) => {
+            let x = push(s, LTy::V, OOp::LocalGet(s.opt.sr_base[root] + slot));
+            set(s, i.dst, x);
+            after(s, i.dst);
+            return true;
+        }
         (Some(IPred::TempNew(_, len)), op) => {
             let base = s.opt.sr_base[&i.dst];
             for index in 0..*len {
@@ -1075,6 +1095,12 @@ pub(super) fn inst(s: &mut Sp, i: &mir::Inst) -> bool {
             }
             let write = push(s, LTy::V, OOp::LocalSet(s.opt.sr_base[o] + slot, x));
             set(s, i.dst, write);
+            return true;
+        }
+        (Some(IPred::TempLength(n)), Op::GetProp(..)) => {
+            let value = s.push(LTy::F64, LOp::ConstF64(*n as f64));
+            let x = s.conv(value, rep_lty(rep(s, i.dst)));
+            set(s, i.dst, x);
             return true;
         }
         (Some(IPred::TempTest(truth)), _) => {

@@ -624,6 +624,11 @@ pub enum IPred {
     TempNew(crate::mir_temps::Kind, u32),
     TempSlot(u32),
     TempTest(bool),
+    TempLength(u32),
+    /// A nullable record flows into a presence test. The merge retains
+    /// null/undefined or boxed true. Only certified reads see the locals.
+    TempPresent(u32),
+    TempRead(ValId, u32),
     /// `a + b`, `a < b` (`<=`, `>`, `>=`) whose operands are proven primitives that are neither strings nor BigInts (numbers,
     /// booleans, undefined, null): the operation is numeric on ToNumber of each operand, which runs no code
     NumPrim,
@@ -807,6 +812,8 @@ pub struct FuncPred {
     /// Array.prototype[Symbol.iterator] is intact (no INH_ALL or @@iterator patch): lir.rs `rest_local` may put rest arrays
     /// iterated via stack `IterHere` (`GetIterator`) on the C stack (`TSN_V2_REST_ITER=0` off)
     pub rest_iter: bool,
+    /// Recheck adjacent array literals and stack iteration records in final LIR.
+    pub iter_literals: bool,
 }
 
 impl FuncPred {
@@ -822,13 +829,13 @@ impl FuncPred {
                 MTy::Cell => Rep::Cell,
             })
             .collect();
-        FuncPred { reps, insts: BTreeMap::new(), sig: Sig::generic(f.nparams), sigs: BTreeMap::new(), mods: BTreeMap::new(), const_mods: BTreeMap::new(), local_mods: BTreeMap::new(), nothrow_calls: Default::default(), hint: None, ranges: Vec::new(), pure_loads: Default::default(), null_loads: Default::default(), pins: Default::default(), ro_mark: Default::default(), lit_far: Default::default(), str_recv: Default::default(), traps: BTreeMap::new(), dead_blocks: Default::default(), dead_fn: false, inst_cap: None, check: false, contract: None, rcon: None, ctr_generic: None, kinds: BTreeMap::new(), stack: Default::default(), big: Default::default(), rest_iter: false }
+        FuncPred { reps, insts: BTreeMap::new(), sig: Sig::generic(f.nparams), sigs: BTreeMap::new(), mods: BTreeMap::new(), const_mods: BTreeMap::new(), local_mods: BTreeMap::new(), nothrow_calls: Default::default(), hint: None, ranges: Vec::new(), pure_loads: Default::default(), null_loads: Default::default(), pins: Default::default(), ro_mark: Default::default(), lit_far: Default::default(), str_recv: Default::default(), traps: BTreeMap::new(), dead_blocks: Default::default(), dead_fn: false, inst_cap: None, check: false, contract: None, rcon: None, ctr_generic: None, kinds: BTreeMap::new(), stack: Default::default(), big: Default::default(), rest_iter: false, iter_literals: false }
     }
     /// what the emission cache keys on besides the MIR: everything LIR specialization reads
     pub fn fingerprint(&self) -> String {
         format!("{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}", self.reps, self.insts, self.sig, self.sigs, self.mods, self.const_mods, self.local_mods, self.nothrow_calls, self.hint, self.pure_loads, self.str_recv, self.pins, self.ro_mark, self.lit_far)
             + &format!("{:?}", self.null_loads)
-            + &format!("{:?}{:?}{:?}{:?}{:?}{:?}{:?}", self.traps, self.dead_blocks, self.dead_fn, self.inst_cap, self.check, self.contract, self.stack) + &format!("{:?}", self.big) + &format!("{:?}{:?}", self.rcon, self.rest_iter)
+            + &format!("{:?}{:?}{:?}{:?}{:?}{:?}{:?}", self.traps, self.dead_blocks, self.dead_fn, self.inst_cap, self.check, self.contract, self.stack) + &format!("{:?}", self.big) + &format!("{:?}{:?}{:?}", self.rcon, self.rest_iter, self.iter_literals)
     }
     /// MIR annotated with the predictions (TSN_V2_DUMP=pred)
     pub fn dump(&self, f: &mir::Func) -> String {
@@ -978,6 +985,9 @@ const INH_GALL: u32 = u32::MAX - 9;
 pub(super) const INH_DEF_TA: u32 = u32::MAX - 10;
 /// a non-numeric computed-key write of a non-primitive value (or `Object.assign`) reached an unknown receiver
 pub(super) const INH_TW_OBJ: u32 = u32::MAX - 11;
+/// A user may reach a typed array prototype, including through an alias.
+/// A later definition can then change inherited length even on fresh views.
+pub(super) const INH_TA_PROTO: u32 = u32::MAX - 12;
 /// with a key index: that own key of a built-in global object may have been written (`intact`)
 const INH_G_BIT: u32 = 1 << 30;
 /// with the key index of a global's name (`Math`): any own key of that built-in global object may have been written
@@ -1542,6 +1552,7 @@ impl<'a> G<'a> {
             INH_GALL => "any own key of a built-in global object".to_string(),
             INH_DEF_TA => "defineProperty/setPrototypeOf on unknown/TA".to_string(),
             INH_TW_OBJ => "computed non-prim write on unknown".to_string(),
+            INH_TA_PROTO => "typed array prototype exposed".to_string(),
             k if k & INH_GOBJ_BIT != 0 && k & (INH_G_BIT | INH_ACC_BIT) == 0 => format!("any own key of {}", self.keys[(k & !INH_GOBJ_BIT) as usize]),
             k if k & INH_G_BIT != 0 && k & INH_ACC_BIT == 0 => format!("own key {} of a built-in global object", self.keys[(k & !INH_G_BIT) as usize]),
             k if k & INH_ACC_BIT != 0 => format!("key {} defined", self.keys[(k & !INH_ACC_BIT) as usize]),
@@ -2717,6 +2728,12 @@ impl<'a> G<'a> {
         true
     }
     fn transfer(&mut self, fi: u32, i: &mir::Inst) -> AV {
+        // Built-in initialization wires the typed-array prototype chain
+        // itself. Synthesized instructions often have no source offset.
+        fn initializes_views(f: &mir::Func) -> bool {
+            f.is_init && f.locs.first().is_some_and(|l| matches!(l.url.as_str(),
+                "tsn:/lib/node/internal/bytes.ts" | "tsn:/lib/node/internal/globals.ts"))
+        }
         let v = |g: &G, x: ValId| g.refined(fi, x);
         self.cur_dst = i.dst;
         // Legacy method decorators are applied by a helper with ([decorators], target, key, null).
@@ -3161,6 +3178,15 @@ impl<'a> G<'a> {
                     }
                 }
                 let a = v(self, *o);
+                if self.opts.seal
+                    && ((k == "prototype" && a.objs.iter().any(|c| self.cls.ta_ctors.contains(c)))
+                        || (matches!(k.as_str(), "__proto__" | "constructor") && a.objs.iter().any(|s| self.cls.ta_elems.contains_key(s)))
+                        || (k.ends_with("Array") && matches!(self.global_name(fi, *o), Some("globalThis" | "global" | "window" | "self"))
+                            && crate::nodelib::GLOBALS.iter().any(|&(n,m,_)| m == "internal/bytes" && n == k.as_str())))
+                    && !initializes_views(&self.funcs[fi as usize])
+                {
+                    self.flow(NK::Inh(INH_TA_PROTO), &AV::top());
+                }
                 if a.top
                     && let Some(r) = self.native_get(fi, *o, k)
                 {
@@ -3192,6 +3218,12 @@ impl<'a> G<'a> {
                     return AV::default(); // no key yet (bottom): not "any key"
                 }
                 self.to_primitive(&b);
+                if self.opts.seal && (b.top || b.prim & P_STR != 0 || !b.objs.is_empty())
+                    && a.objs.iter().any(|s| self.cls.ta_ctors.contains(s) || self.cls.ta_elems.contains_key(s))
+                    && !initializes_views(&self.funcs[fi as usize])
+                {
+                    self.flow(NK::Inh(INH_TA_PROTO), &AV::top());
+                }
                 // (ckeys: a computed key that yields a defining built-in stops the program, rt/tsn2_closed.h)
                 if a.top && (b.top || b.prim & P_STR != 0) && !self.cw_key(fi, *k) && self.may_name_definer(fi, *k) && !self.read_inert(fi, i.dst) {
                     if !self.opts.seal {
@@ -3673,6 +3705,12 @@ impl<'a> G<'a> {
             Op::CallMethod(o, k, args, _) => {
                 let a = v(self, *o);
                 let avs: Vec<AV> = args.iter().map(|&x| v(self, x)).collect();
+                if self.opts.seal && k == "getPrototypeOf"
+                    && avs.first().is_some_and(|v| v.objs.iter().any(|s| self.cls.ta_elems.contains_key(s)))
+                    && !initializes_views(&self.funcs[fi as usize])
+                {
+                    self.flow(NK::Inh(INH_TA_PROTO), &AV::top());
+                }
                 if self.opts.seal
                     && k == "from"
                     && avs.len() == 1
@@ -6972,6 +7010,8 @@ fn func_pred(g: &G, fi: u32, avs: &[AV], sig: Sig, sigs: &[Sig], names: &FxHashM
     }
     let inst_cap = class::fctor_cap(g, fi).filter(|&c| c > f.inst_hint);
     let rest_iter = rest_iter_on()
+        && g.opts.seal
+        && !g.seal_keys.proto.contains("@@iterator")
         && g.nid.get(&NK::Inh(INH_ALL)).is_none_or(|&n| g.nodes[n as usize].is_empty())
         && ["@@iterator", "Symbol.iterator"].iter().all(|k| {
             g.key_ix.get(*k).is_none_or(|&ki| {
@@ -6979,7 +7019,7 @@ fn func_pred(g: &G, fi: u32, avs: &[AV], sig: Sig, sigs: &[Sig], names: &FxHashM
                     && g.nid.get(&NK::Inh(ki | INH_ACC_BIT)).is_none_or(|&n| g.nodes[n as usize].is_empty())
             })
         });
-    (FuncPred { reps, insts, sig, sigs: callee_sigs, mods, const_mods, local_mods: BTreeMap::new(), nothrow_calls: Default::default(), hint: None, ranges, pure_loads, null_loads, pins, ro_mark, lit_far, str_recv, traps: BTreeMap::new(), dead_blocks: Default::default(), dead_fn: false, inst_cap, check: false, contract, rcon: None, ctr_generic: None, kinds, stack: Default::default(), big, rest_iter }, st)
+    (FuncPred { reps, insts, sig, sigs: callee_sigs, mods, const_mods, local_mods: BTreeMap::new(), nothrow_calls: Default::default(), hint: None, ranges, pure_loads, null_loads, pins, ro_mark, lit_far, str_recv, traps: BTreeMap::new(), dead_blocks: Default::default(), dead_fn: false, inst_cap, check: false, contract, rcon: None, ctr_generic: None, kinds, stack: Default::default(), big, rest_iter, iter_literals: false }, st)
 }
 
 /// Result of a Number-or-BigInt operation (ToNumeric of the operands): a Number in `r`, or a BigInt when every operand may be

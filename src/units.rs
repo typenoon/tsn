@@ -286,6 +286,9 @@ fn lower_fn(f: &mir::Func, p: &FuncPred, nothrow: &Nothrow, heat: u8) -> (lir::L
     }
     super::lir_typeof::run(&mut l, &strs);
     super::lir_iter::run(&mut l, &strs);
+    if p.iter_literals {
+        super::lir_iter::local_arrays(&mut l);
+    }
     super::lir_cat::run(&mut l, &strs);
     super::lir_sink::run(&mut l);
     // Math.floor / ceil / trunc / round outside loops (predict.rs made them calls of the runtime's functions): inline where
@@ -462,7 +465,7 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
     // TSN_V2_OPT=assume (src/assume.rs): the assumption points
     super::assume::insert(&mut funcs);
     // opt seal: the program's patches of built-ins in plain sight (src/predict_seal.rs), for the solve and main
-    predict::seal::set_table(if opts.seal { &funcs[..] } else { &[] });
+    predict::seal::set_table(if opts.seal { &funcs[..] } else { &[] }, mods);
     let need_early_preds = std::env::var_os("TSN_V2_TYPES_STATS").is_some()
         || std::env::var_os("TSN_V2_REACH").is_some_and(|v| !v.is_empty())
         || super::types::may_drop_proven();
@@ -611,11 +614,14 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
         let bindings = super::mir_temps::builtins(mods, &funcs);
         for f in &funcs {
             if let Some(p) = preds.funcs.get_mut(&f.id) {
+                p.iter_literals = !forge && p.rest_iter && p.stack.is_empty() && !p.check && !p.dead_fn
+                    && p.ctr_generic.is_none() && !f.is_init && f.gk == hir::GenKind::None
+                    && f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, mir::Op::Prim(hir::Prim::GetIterator, _)));
                 let (updates, notes) = super::mir_temps::analyze(f, p, &bindings, diagnostics.is_some());
                 if !notes.is_empty() && let Some(map) = diagnostics.as_deref_mut() {
                     map.insert(f.id, notes);
                 }
-                temps += updates.values().filter(|x| matches!(x, predict::IPred::TempNew(..))).count();
+                temps += updates.values().filter(|x| matches!(x, predict::IPred::TempNew(..) | predict::IPred::TempPresent(_))).count();
                 p.insts.extend(updates);
             }
         }
@@ -702,6 +708,26 @@ pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Op
             })
             .collect::<Vec<_>>(),
     );
+    if report_temps {
+        for (f, af) in funcs.iter().zip(&out) {
+            if !preds.funcs.get(&f.id).is_some_and(|p| p.iter_literals) { continue; }
+            for (b, depth) in af.lir.blocks.iter().zip(super::audit::lir_loop_depth(&af.lir)) {
+                for i in &b.insts {
+                    if matches!(i.op, lir::LOp::Opt(super::lir_opt::OOp::NewArrStk(..))) {
+                        use super::mir_temps::{Kind, Note};
+                        // The MIR pass rejected this use for scalar slots. Report only
+                        // the final storage decision, once per copy at this location.
+                        let notes = temps.entry(f.id).or_default();
+                        let result = Note { site: i.src, at: i.src, depth, kind: Kind::IterArray, reason: None };
+                        let old = notes.iter_mut()
+                            .filter(|n| n.site == i.src && n.kind == Kind::Array && n.reason.is_some())
+                            .min_by_key(|n| n.depth.abs_diff(depth));
+                        if let Some(n) = old { *n = result; } else { notes.push(result); }
+                    }
+                }
+            }
+        }
+    }
     crate::prof::mark("v2: audit LIR lowered");
     Ok(AuditLir { temps, funcs: out, hinted_clones: preds.clones.len(), rcon_stats: preds.rcon_stats })
 }
