@@ -30,6 +30,16 @@ static inline __attribute__((always_inline)) TsnV tsn2p_new_inst_stk(TsnV ctor, 
   }
   return tsn2p_new_inst_slow(ctor, cache, n, keys, ks);
 }
+// A zero-argument arrow that returns a single by-value capture. Only the
+// direct entry reads its environment. No JavaScript code sees this wrapper.
+static inline TsnV tsn2_getter_stk(uint64_t *k, TsnCode2 code, const char *name, TsnV value) {
+  _Static_assert(sizeof(TsnFn2) + sizeof(TsnV) <= 9 * sizeof(uint64_t), "getter frame slot");
+  TsnFn2 *f = (TsnFn2 *)TSN2_STK_OBJ(k, tsn2_hc_fnroot(), 8);
+  f->s0 = 0; f->code = code; f->name = name; f->construct = NULL;
+  f->flags = TSN2_FN_USER; f->inst_cap = 0; f->inst_hc = NULL;
+  f->nenv = 1; f->vmask = 1; f->env[0] = value;
+  return tsn2_ov((TsnObj2 *)f);
+}
 // (array literals on the stack: tsn2_new_arr_stk in tsn2_arr.h, the one file that touches the element storage)
 #ifdef TSN2_VERIFY
 #define TSN2_STK_POISON ((TsnHC2 *)(uintptr_t)0xDEAD57AC0000ull)

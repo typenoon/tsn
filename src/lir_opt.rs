@@ -94,6 +94,8 @@ pub enum OOp {
     NewArrF(Vec<LVal>),
     /// an array literal on the C stack (src/mir_escape.rs): buffer `sk<n>`, inline element capacity `cap` (rt/tsn2_stk.h)
     NewArrStk(Vec<LVal>, u32, u32),
+    /// A synchronous getter in a C frame (lir_getter.rs): function, capture, buffer id.
+    GetterStk(DeclId, LVal, u32),
     /// IPred::NewLit: an object of the shape's class (tsn2_alloc_obj), value i stored in slot slots[i] (literal order: a
     /// repeated key's later value wins) inside the same C expression, so nothing that may allocate or call runs between the
     /// allocation and the last slot store (tsn2_gc.h's contract for LIR allocation: no barrier on those stores).
@@ -2394,6 +2396,7 @@ pub fn operands(op: &OOp) -> Vec<LVal> {
         OOp::TaGet(a, b, ..) => vec![*a, *b],
         OOp::DvGet { o, off, le_val, .. } => [*o, *off].into_iter().chain(le_val.iter().copied()).collect(),
         OOp::ArrSet(a, b, c, _) | OOp::TaSet(a, b, c, _) | OOp::ArrSetD(a, b, c, _) | OOp::ArrSetV(a, b, c, _) | OOp::ArrSetF(a, b, c) => vec![*a, *b, *c],
+        OOp::GetterStk(_, v, _) => vec![*v],
         OOp::NewArrF(vs) | OOp::NewLit(_, _, vs, _, _) | OOp::NewArrStk(vs, _, _) => vs.clone(),
         OOp::CallMaybe { f, this, args, .. } => std::iter::once(*f).chain(this.iter().copied()).chain(args.iter().copied()).collect(),
         OOp::CallG { f, this, args, va, .. } => [*f, *this].into_iter().chain(args.iter().copied()).chain(va.iter().copied()).collect(),
@@ -2586,6 +2589,7 @@ pub fn emit(op: &OOp, val: &dyn Fn(LVal) -> String, local: &dyn Fn(u32) -> Strin
         OOp::ArrGetF(o, k) => format!("tsn2p_arr_getf({}, {})", val(*o), val(*k)),
         OOp::ArrSetF(o, k, v) => return (format!("tsn2p_arr_setf({}, {}, {})", val(*o), val(*k), val(*v)), true),
         OOp::ArrPushF(o, v) => format!("tsn2p_arr_pushf({}, {})", val(*o), val(*v)),
+        OOp::GetterStk(g, v, n) => format!("tsn2_getter_stk(sk{n}, {}, {}, {})", super::emit_c::ename(*g), super::emit_c::nmname(*g), val(*v)),
         OOp::NewArrStk(vs, n, cap) => {
             if vs.is_empty() {
                 format!("tsn2_new_arr_stk(sk{n}, {cap}, 0, NULL)")
@@ -2961,6 +2965,7 @@ pub fn stack_decls<'a>(ops: impl Iterator<Item = &'a OOp>) -> (String, Vec<u32>)
         .filter_map(|o| match o {
             OOp::NewLit(sh, _, _, Some(n), _) => Some((*n, sh.cap)),
             OOp::NewInst { stk: Some(x), .. } => Some(*x),
+            OOp::GetterStk(_, _, n) => Some((*n, 8)),   // TsnFn2 + one captured value (tsn2_stk.h)
             OOp::NewArrStk(_, n, cap) => Some((*n, 4 + cap)),   // the array's 4 words, the element block's header
             _ => None,
         })

@@ -381,6 +381,10 @@ impl Ck<'_> {
                 res(self, "NewLit", V)
             }
             OOp::LitTree(_) => res(self, "LitTree", V),
+            OOp::GetterStk(_, v, _) => {
+                self.want("GetterStk", *v, V);
+                res(self, "GetterStk", V)
+            }
             OOp::NewArrStk(xs, _, cap) => {
                 self.all("NewArrStk", xs, V);
                 if xs.len() > *cap as usize {

@@ -814,6 +814,8 @@ pub struct FuncPred {
     pub rest_iter: bool,
     /// Recheck adjacent array literals and stack iteration records in final LIR.
     pub iter_literals: bool,
+    /// (direct consumer, parameter, getter) facts from lir_getter.rs
+    pub getters: std::collections::BTreeSet<(DeclId, usize, DeclId)>,
 }
 
 impl FuncPred {
@@ -829,13 +831,13 @@ impl FuncPred {
                 MTy::Cell => Rep::Cell,
             })
             .collect();
-        FuncPred { reps, insts: BTreeMap::new(), sig: Sig::generic(f.nparams), sigs: BTreeMap::new(), mods: BTreeMap::new(), const_mods: BTreeMap::new(), local_mods: BTreeMap::new(), nothrow_calls: Default::default(), hint: None, ranges: Vec::new(), pure_loads: Default::default(), null_loads: Default::default(), pins: Default::default(), ro_mark: Default::default(), lit_far: Default::default(), str_recv: Default::default(), traps: BTreeMap::new(), dead_blocks: Default::default(), dead_fn: false, inst_cap: None, check: false, contract: None, rcon: None, ctr_generic: None, kinds: BTreeMap::new(), stack: Default::default(), big: Default::default(), rest_iter: false, iter_literals: false }
+        FuncPred { reps, insts: BTreeMap::new(), sig: Sig::generic(f.nparams), sigs: BTreeMap::new(), mods: BTreeMap::new(), const_mods: BTreeMap::new(), local_mods: BTreeMap::new(), nothrow_calls: Default::default(), hint: None, ranges: Vec::new(), pure_loads: Default::default(), null_loads: Default::default(), pins: Default::default(), ro_mark: Default::default(), lit_far: Default::default(), str_recv: Default::default(), traps: BTreeMap::new(), dead_blocks: Default::default(), dead_fn: false, inst_cap: None, check: false, contract: None, rcon: None, ctr_generic: None, kinds: BTreeMap::new(), stack: Default::default(), big: Default::default(), rest_iter: false, iter_literals: false, getters: Default::default() }
     }
     /// what the emission cache keys on besides the MIR: everything LIR specialization reads
     pub fn fingerprint(&self) -> String {
         format!("{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}", self.reps, self.insts, self.sig, self.sigs, self.mods, self.const_mods, self.local_mods, self.nothrow_calls, self.hint, self.pure_loads, self.str_recv, self.pins, self.ro_mark, self.lit_far)
             + &format!("{:?}", self.null_loads)
-            + &format!("{:?}{:?}{:?}{:?}{:?}{:?}{:?}", self.traps, self.dead_blocks, self.dead_fn, self.inst_cap, self.check, self.contract, self.stack) + &format!("{:?}", self.big) + &format!("{:?}{:?}{:?}", self.rcon, self.rest_iter, self.iter_literals)
+            + &format!("{:?}{:?}{:?}{:?}{:?}{:?}{:?}", self.traps, self.dead_blocks, self.dead_fn, self.inst_cap, self.check, self.contract, self.stack) + &format!("{:?}", self.big) + &format!("{:?}{:?}{:?}{:?}", self.rcon, self.rest_iter, self.iter_literals, self.getters)
     }
     /// MIR annotated with the predictions (TSN_V2_DUMP=pred)
     pub fn dump(&self, f: &mir::Func) -> String {
@@ -7019,7 +7021,7 @@ fn func_pred(g: &G, fi: u32, avs: &[AV], sig: Sig, sigs: &[Sig], names: &FxHashM
                     && g.nid.get(&NK::Inh(ki | INH_ACC_BIT)).is_none_or(|&n| g.nodes[n as usize].is_empty())
             })
         });
-    (FuncPred { reps, insts, sig, sigs: callee_sigs, mods, const_mods, local_mods: BTreeMap::new(), nothrow_calls: Default::default(), hint: None, ranges, pure_loads, null_loads, pins, ro_mark, lit_far, str_recv, traps: BTreeMap::new(), dead_blocks: Default::default(), dead_fn: false, inst_cap, check: false, contract, rcon: None, ctr_generic: None, kinds, stack: Default::default(), big, rest_iter, iter_literals: false }, st)
+    (FuncPred { reps, insts, sig, sigs: callee_sigs, mods, const_mods, local_mods: BTreeMap::new(), nothrow_calls: Default::default(), hint: None, ranges, pure_loads, null_loads, pins, ro_mark, lit_far, str_recv, traps: BTreeMap::new(), dead_blocks: Default::default(), dead_fn: false, inst_cap, check: false, contract, rcon: None, ctr_generic: None, kinds, stack: Default::default(), big, rest_iter, iter_literals: false, getters: Default::default() }, st)
 }
 
 /// Result of a Number-or-BigInt operation (ToNumeric of the operands): a Number in `r`, or a BigInt when every operand may be

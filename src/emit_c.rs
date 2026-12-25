@@ -48,7 +48,7 @@ fn fname(d: DeclId) -> String {
     format!("f_{:016x}", d.0)
 }
 /// the generic entry ([[Call]] convention) of a function
-fn ename(d: DeclId) -> String {
+pub(crate) fn ename(d: DeclId) -> String {
     format!("e_{:016x}", d.0)
 }
 /// the [[Construct]] entry of a constructor function
@@ -99,7 +99,7 @@ fn site(f: &LFunc, n: u32) -> String {
 }
 
 /// a function's `name` as a C string constant, defined once by `link` (so a function's C does not depend on others)
-fn nmname(d: DeclId) -> String {
+pub(crate) fn nmname(d: DeclId) -> String {
     format!("nm_{:016x}", d.0)
 }
 /// the arguments after the [[Call]] entry when making a function object: its [[Construct]] entry (or NULL) and the

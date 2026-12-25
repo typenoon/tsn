@@ -68,6 +68,8 @@ fn lty_of(c: u8) -> Option<LTy> {
     })
 }
 
+#[path = "lir_getter.rs"]
+mod getter;
 type Nothrow = rustc_hash::FxHashSet<hir::DeclId>;
 
 /// The direct callees of `f` the throws summary proved not to throw (sorted).
@@ -294,6 +296,7 @@ fn lower_fn(f: &mir::Func, p: &FuncPred, nothrow: &Nothrow, heat: u8) -> (lir::L
         super::lir_cat::prefixes(&mut l);
     }
     super::lir_sink::run(&mut l);
+    getter::run(&mut l, p);
     // Math.floor / ceil / trunc / round outside loops (predict.rs made them calls of the runtime's functions): inline where
     // the function's heat says so (predict_pspec.rs mathinl)
     // (`small`: a function a loop may run whose body is short — colord's `round(number, digits)` helper, called from
@@ -660,6 +663,9 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
     for c in &preds.clones {
         super::heat::alias(c.id, c.orig);
     }
+    if enabled && !forge && !std::env::var("TSN_V2_STACK_GETTER").is_ok_and(|v| v == "0") {
+        getter::plan(&funcs, &mut preds, &nothrow);
+    }
     Ok(PreparedMir { funcs, module_vars, owner, preds, nothrow, repeated, loop_callees, inlined, layout, resolved })
 }
 
@@ -713,9 +719,13 @@ pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Op
     );
     if report_temps {
         for (f, af) in funcs.iter().zip(&out) {
-            if !preds.funcs.get(&f.id).is_some_and(|p| p.iter_literals) { continue; }
+            if !preds.funcs.get(&f.id).is_some_and(|p| p.iter_literals || !p.getters.is_empty()) { continue; }
             for (b, depth) in af.lir.blocks.iter().zip(super::audit::lir_loop_depth(&af.lir)) {
                 for i in &b.insts {
+                    if matches!(i.op, lir::LOp::Opt(super::lir_opt::OOp::GetterStk(..))) {
+                        use super::mir_temps::{Kind, Note};
+                        temps.entry(f.id).or_default().push(Note { site: i.src, at: i.src, depth, kind: Kind::Getter, reason: None });
+                    }
                     if matches!(i.op, lir::LOp::Opt(super::lir_opt::OOp::NewArrStk(..))) {
                         use super::mir_temps::{Kind, Note};
                         // The MIR pass rejected this use for scalar slots. Report only

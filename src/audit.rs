@@ -862,6 +862,10 @@ pub fn analyze(mods: &[hir::Module], lir: &AuditLir, project_root: &str, opts: &
                 let (category, message, why, suggestion) = match note.reason {
                     Some(reason) => ("temp-retained", format!("Kept {object} in `{}`", f.name), reason,
                         "Keep the allocation when identity or sharing matters. Only direct, fixed, in-bounds slot uses qualify."),
+                    None if note.kind == crate::mir_temps::Kind::Getter =>
+                        ("temp-elided", format!("Moved {object} into the C frame of `{}`", f.name),
+                        "A synchronous direct callee only invokes this getter. Its captured value is unchanged.",
+                        "No source change needed."),
                     None if note.kind == crate::mir_temps::Kind::IterArray =>
                         ("temp-elided", format!("Moved {object} into the C frame of `{}`", f.name),
                         "Only a frame-local iterator reads this array. This optimization applies to the C backend.",
