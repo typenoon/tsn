@@ -74,25 +74,29 @@ static inline int64_t tsn2_coll_find_s(TsnColl2 *c, TsnV k) {
   }
   return tsn2_coll_find(c, k);
 }
+// Counting can expose a changed method, even if the receiver's class
+// stayed the same. Keep this lookup off the normal path.
+TSN2_FN TSN2_RCOLD TsnV tsn2_counted_set_call(TsnV o, const char *name, TsnV k) {
+  TsnV f = tsn2_getk(o, tsn2_iname(name));
+  return tsn2_pend ? TSN2_UNDEF : tsn2_call(f, o, 1, &k);
+}
+
 // A proven local Set (lir_set.rs). s[0] is the table or HOLE, s[1] the
 // sole key or HOLE. Both are ordinary tagged roots in the caller's frame.
 // No address into the frame is ever passed to user code or stored on the heap.
-TSN2_FN TsnV tsn2_local_set_new(TsnV *s) {
+static inline __attribute__((always_inline)) TsnV tsn2_local_set_new(TsnV *s) {
   s[0] = s[1] = TSN2_HOLE;
   // Diagnostic counting permits unpredicted prototype writes. Keep one
   // real receiver throughout, including before a method is replaced.
   if (__builtin_expect(tsn2_cw_counting, 0)) s[0] = tsn2_ov((TsnObj2 *)tsn2_coll_new(false, tsn2_set_proto));
   return TSN2_UNDEF;
 }
-TSN2_FN TsnV tsn2_local_set_has(TsnV *s, TsnV k) {
+static inline __attribute__((always_inline)) TsnV tsn2_local_set_has(TsnV *s, TsnV k) {
   if (s[0] == TSN2_HOLE) return tsn2_bool(s[1] != TSN2_HOLE && tsn2_samevaluezero(s[1], k));
-  if (__builtin_expect(tsn2_cw_counting, 0)) {
-    TsnV f = tsn2_getk(s[0], tsn2_iname("has"));
-    return tsn2_pend ? TSN2_UNDEF : tsn2_call(f, s[0], 1, &k);
-  }
+  if (__builtin_expect(tsn2_cw_counting, 0)) return tsn2_counted_set_call(s[0], "has", k);
   return tsn2_bool(tsn2_coll_find_s((TsnColl2 *)tsn2_o(s[0]), k) >= 0);
 }
-TSN2_FN TsnV tsn2_local_set_add(TsnV *s, TsnV k) {
+static inline __attribute__((always_inline)) TsnV tsn2_local_set_add(TsnV *s, TsnV k) {
   if (s[0] == TSN2_HOLE) {
     if (s[1] == TSN2_HOLE) { s[1] = tsn2_coll_key(k); return TSN2_UNDEF; }
     if (tsn2_samevaluezero(s[1], k)) return TSN2_UNDEF;
@@ -102,8 +106,7 @@ TSN2_FN TsnV tsn2_local_set_add(TsnV *s, TsnV k) {
     tsn2_coll_add(c, s[1], TSN2_UNDEF);
     s[1] = TSN2_HOLE;
   } else if (__builtin_expect(tsn2_cw_counting, 0)) {
-    TsnV f = tsn2_getk(s[0], tsn2_iname("add"));
-    if (!tsn2_pend) tsn2_call(f, s[0], 1, &k);
+    tsn2_counted_set_call(s[0], "add", k);
     return TSN2_UNDEF;
   }
   tsn2_coll_add((TsnColl2 *)tsn2_o(s[0]), k, TSN2_UNDEF);
@@ -115,7 +118,7 @@ static inline TsnV tsn2p_cm_get(TsnV o, TsnStr2 *k, TsnPIC2 **cp, TsnV x) {
   return tsn2p_coll_get(o, k, cp, x);
 }
 static inline TsnV tsn2p_cm_has(TsnV o, TsnStr2 *k, TsnPIC2 **cp, TsnV x) {
-  if (__builtin_expect(tsn2_iscoll0(o), 1)) return tsn2_bool(tsn2_coll_find_s((TsnColl2 *)tsn2_o(o), x) >= 0);
+  if (__builtin_expect(!tsn2_cw_counting && tsn2_iscoll0(o), 1)) return tsn2_bool(tsn2_coll_find_s((TsnColl2 *)tsn2_o(o), x) >= 0);
   return tsn2p_coll_has(o, k, cp, x);
 }
 static inline TsnV tsn2p_cm_del(TsnV o, TsnStr2 *k, TsnPIC2 **cp, TsnV x) {
@@ -123,7 +126,7 @@ static inline TsnV tsn2p_cm_del(TsnV o, TsnStr2 *k, TsnPIC2 **cp, TsnV x) {
   return tsn2p_coll_del(o, k, cp, x);
 }
 static inline TsnV tsn2p_cm_sadd(TsnV o, TsnStr2 *k, TsnPIC2 **cp, TsnV x) {
-  if (__builtin_expect(tsn2_isset0(o), 1)) { tsn2_coll_add((TsnColl2 *)tsn2_o(o), x, TSN2_UNDEF); return o; }
+  if (__builtin_expect(!tsn2_cw_counting && tsn2_isset0(o), 1)) { tsn2_coll_add((TsnColl2 *)tsn2_o(o), x, TSN2_UNDEF); return o; }
   return tsn2p_coll_sadd(o, k, cp, x);
 }
 static inline TsnV tsn2p_cm_set(TsnV o, TsnStr2 *k, TsnPIC2 **cp, TsnV x, TsnV v) {
