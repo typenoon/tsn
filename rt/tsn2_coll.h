@@ -237,7 +237,7 @@ TSN2_FN void tsn2_coll_add(TsnColl2 *c, TsnV k, TsnV v) {
     else {
       uint32_t ncap = c->cap ? c->cap * 2 : 8;
       TsnV *nk = (TsnV *)tsn2_alloc(TSN2_GK_VALS, sizeof(TsnV) * ncap * c->st);
-      memcpy(nk, c->keys, sizeof(TsnV) * c->used * c->st);
+      if (c->used) memcpy(nk, c->keys, sizeof(TsnV) * c->used * c->st);
       c->keys = nk; tsn2_wb(&c->keys);
       c->cap = ncap;
     }
@@ -273,10 +273,9 @@ TSN2_FN TsnColl2 *tsn2_coll_new(bool map, TsnObj2 *proto) {
   TsnColl2 *c = (TsnColl2 *)tsn2_alloc(TSN2_GK_OBJ, sizeof(TsnColl2));
   c->hc = h;
   c->st = map ? 2 : 1;
-  TsnV *k = (TsnV *)tsn2_alloc(TSN2_GK_VALS, sizeof(TsnV) * 8 * c->st);
-  c->keys = k; tsn2_wb(&c->keys);
-  c->cap = 8;
-  tsn2_coll_reindex(c, 16, false);
+  // The zeroed object is a valid empty table, also for weak collections.
+  // Leave keys and idx null until the first insertion or bulk copy. An
+  // iterator can already have an epoch when tsn2_coll_add grows from zero.
   return c;
 }
 TSN2_FN TsnColl2 *tsn2_this_coll(TsnV t, bool map, const char *m) {
