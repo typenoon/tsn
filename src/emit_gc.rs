@@ -18,6 +18,8 @@ pub struct Frame {
     ncells: usize,
     /// iteration records I_[] (OOp::IterHere)
     niters: usize,
+    /// local Set state S_[][2] (lir_set.rs)
+    nsets: usize,
     /// their Map / Set Iterator buffers KV_[] (OOp::IterHereKV)
     kv: bool,
     /// C expression of each scalar-replacement local (`l{n}`)
@@ -122,6 +124,7 @@ pub fn frame(f: &LFunc) -> Frame {
     let mut boxed = vec![false; n];
     let mut box_src = vec![u32::MAX; n];
     let mut modkey = vec![false; n];
+    let mut nsets = 0;
     let (mut nargs, mut ncells, mut niters, mut kv) = (0usize, 0usize, 0usize, false);
     for b in &f.blocks {
         for i in &b.insts {
@@ -137,6 +140,7 @@ pub fn frame(f: &LFunc) -> Frame {
                     nargs = nargs.max(a.len())
                 }
                 LOp::MakeClosure(_, c) => ncells = ncells.max(c.len()),
+                LOp::Opt(super::lir_opt::OOp::SmallSetNew(n)) => nsets = nsets.max(*n as usize + 1),
                 LOp::Opt(super::lir_opt::OOp::IterHere(n, ..)) => niters = niters.max(*n as usize + 1),
                 LOp::Opt(super::lir_opt::OOp::IterHereKV(n, ..)) => {
                     niters = niters.max(*n as usize + 1);
@@ -166,7 +170,7 @@ pub fn frame(f: &LFunc) -> Frame {
             }
         }
     }
-    Frame { names: (0..n).map(|v| format!("v{v}")).collect(), nparams: f.nparams, ncaptures: f.ncaptures, nargs, ncells, niters, kv, locals_e: (0..f.locals.len()).map(|i| format!("l{i}")).collect(), may_ptr, boxed, box_src, modkey }
+    Frame { names: (0..n).map(|v| format!("v{v}")).collect(), nparams: f.nparams, ncaptures: f.ncaptures, nargs, ncells, niters, nsets, kv, locals_e: (0..f.locals.len()).map(|i| format!("l{i}")).collect(), may_ptr, boxed, box_src, modkey }
 }
 
 impl Frame {
@@ -213,6 +217,9 @@ impl Frame {
         let mut o = String::new();
         if self.nargs > 0 {
             o.push_str(&format!("  TsnV A_[{}];\n", self.nargs));
+        }
+        if self.nsets > 0 {
+            o.push_str(&format!("  TsnV S_[{}][2];\n", self.nsets));
         }
         if self.niters > 0 {
             o.push_str(&format!("  TsnIter2 I_[{}];\n", self.niters));

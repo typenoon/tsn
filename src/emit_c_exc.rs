@@ -142,7 +142,7 @@ fn no_pend(i: &LInst) -> bool {
         2 => true,
         1 => !matches!(
             i.op,
-            LOp::CallDirect(..) | LOp::EvalMods(..) | LOp::Call(..) | LOp::Construct(..) | LOp::CallMethodIC(..) | LOp::CallMethodElem(..)
+            LOp::CallDirect(..) | LOp::EvalMods(..) | LOp::Call(..) | LOp::Construct(..) | LOp::Opt(OOp::SmallSetNew(..) | OOp::SmallSetAdd(..) | OOp::SmallSetHas(..)) | LOp::CallMethodIC(..) | LOp::CallMethodElem(..)
         ) && !matches!(&i.op, LOp::Opt(o) if format!("{o:?}").starts_with("Call")),
         _ => false,
     }

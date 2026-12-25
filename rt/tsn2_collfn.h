@@ -74,6 +74,42 @@ static inline int64_t tsn2_coll_find_s(TsnColl2 *c, TsnV k) {
   }
   return tsn2_coll_find(c, k);
 }
+// A proven local Set (lir_set.rs). s[0] is the table or HOLE, s[1] the
+// sole key or HOLE. Both are ordinary tagged roots in the caller's frame.
+// No address into the frame is ever passed to user code or stored on the heap.
+TSN2_FN TsnV tsn2_local_set_new(TsnV *s) {
+  s[0] = s[1] = TSN2_HOLE;
+  // Diagnostic counting permits unpredicted prototype writes. Keep one
+  // real receiver throughout, including before a method is replaced.
+  if (__builtin_expect(tsn2_cw_counting, 0)) s[0] = tsn2_ov((TsnObj2 *)tsn2_coll_new(false, tsn2_set_proto));
+  return TSN2_UNDEF;
+}
+TSN2_FN TsnV tsn2_local_set_has(TsnV *s, TsnV k) {
+  if (s[0] == TSN2_HOLE) return tsn2_bool(s[1] != TSN2_HOLE && tsn2_samevaluezero(s[1], k));
+  if (__builtin_expect(tsn2_cw_counting, 0)) {
+    TsnV f = tsn2_getk(s[0], tsn2_iname("has"));
+    return tsn2_pend ? TSN2_UNDEF : tsn2_call(f, s[0], 1, &k);
+  }
+  return tsn2_bool(tsn2_coll_find_s((TsnColl2 *)tsn2_o(s[0]), k) >= 0);
+}
+TSN2_FN TsnV tsn2_local_set_add(TsnV *s, TsnV k) {
+  if (s[0] == TSN2_HOLE) {
+    if (s[1] == TSN2_HOLE) { s[1] = tsn2_coll_key(k); return TSN2_UNDEF; }
+    if (tsn2_samevaluezero(s[1], k)) return TSN2_UNDEF;
+    // Promote exactly once. Insert the old key without replaying a JS call.
+    TsnColl2 *c = tsn2_coll_new(false, tsn2_set_proto);
+    s[0] = tsn2_ov((TsnObj2 *)c);
+    tsn2_coll_add(c, s[1], TSN2_UNDEF);
+    s[1] = TSN2_HOLE;
+  } else if (__builtin_expect(tsn2_cw_counting, 0)) {
+    TsnV f = tsn2_getk(s[0], tsn2_iname("add"));
+    if (!tsn2_pend) tsn2_call(f, s[0], 1, &k);
+    return TSN2_UNDEF;
+  }
+  tsn2_coll_add((TsnColl2 *)tsn2_o(s[0]), k, TSN2_UNDEF);
+  return TSN2_UNDEF; // the add result was proven dead
+}
+
 static inline TsnV tsn2p_cm_get(TsnV o, TsnStr2 *k, TsnPIC2 **cp, TsnV x) {
   if (__builtin_expect(tsn2_ismap0(o), 1)) { TsnColl2 *c = (TsnColl2 *)tsn2_o(o); int64_t e = tsn2_coll_find_s(c, x); return e < 0 ? TSN2_UNDEF : TSN2_CV(c, e); }
   return tsn2p_coll_get(o, k, cp, x);

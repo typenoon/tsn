@@ -28,6 +28,11 @@ pub enum LoadMK {
 #[derive(Clone, Debug)]
 pub enum OOp {
     ConstI32(i32),
+    /// A frame slot of two tagged words, private to this function. New and
+    /// Add produce unused undefined values. Has produces the tagged result.
+    SmallSetNew(u32),
+    SmallSetHas(u32, LVal),
+    SmallSetAdd(u32, LVal),
     /// a V proven to hold this representation's kind of value (number / boolean): no check (TSN2_VERIFY checks)
     Unbox(LTy, LVal),
     /// representation change between numbers and booleans (exact by the range proof)
@@ -2389,7 +2394,7 @@ fn ctyname(t: LTy) -> &'static str {
 /// Whether the operation may allocate on the GC heap (and so collect and move young blocks): direct calls, and the generic
 /// paths behind guards and array accesses (getters / setters run code, arrays grow).
 pub fn is_gc_point(op: &OOp) -> bool {
-    matches!(op, OOp::MethodChkN(..) | OOp::IterHere(..) | OOp::IterHereKV(..) | OOp::Cat(_) | OOp::CatPart(..) | OOp::TaGet(..) | OOp::TaSet(..) | OOp::DvGet { .. } | OOp::TyDebug(..) | OOp::TyChk(..) | OOp::PrivGet(..) | OOp::PrivSet(..) | OOp::LitTree(_) | OOp::CallMaybe { .. } | OOp::CallG { .. } | OOp::GetGuard(..) | OOp::SetGuard(..) | OOp::ArrGet(..) | OOp::ArrSet(..) | OOp::ArrGetD(..) | OOp::ArrGetShr(..) | OOp::ArrGetDN(..) | OOp::ArrGetIN(..) | OOp::ArrGetFN(..) | OOp::ArrSetD(..) | OOp::ArrGetV(..) | OOp::ArrSetV(..) | OOp::ArrIter { .. } | OOp::ArrPush(..) | OOp::ArrGetF(..) | OOp::ArrSetF(..) | OOp::ArrPushF(..) | OOp::NewArrF(_) | OOp::NewLit(..) | OOp::NewInst { .. } | OOp::InstGet { proven: false, .. } | OOp::InstSet { proven: false, .. } | OOp::InstDef { proven: false, .. } | OOp::InstDef { named: true, .. } | OOp::GetM(..) | OOp::LoadM(..) | OOp::CallM(..) | OOp::BorrowSet(..) | OOp::CallMD(..) | OOp::CallMF(..) | OOp::CallMDF(..) | OOp::CallNative(..) | OOp::CallNativeS(..) | OOp::StartsWithCat(..) | OOp::StartsWithCatM(..) | OOp::CallNativeSM(..) | OOp::StrFn(..) | OOp::Call { .. } | OOp::StrCharCode(..))
+    matches!(op, OOp::SmallSetNew(..) | OOp::SmallSetAdd(..) | OOp::SmallSetHas(..) | OOp::MethodChkN(..) | OOp::IterHere(..) | OOp::IterHereKV(..) | OOp::Cat(_) | OOp::CatPart(..) | OOp::TaGet(..) | OOp::TaSet(..) | OOp::DvGet { .. } | OOp::TyDebug(..) | OOp::TyChk(..) | OOp::PrivGet(..) | OOp::PrivSet(..) | OOp::LitTree(_) | OOp::CallMaybe { .. } | OOp::CallG { .. } | OOp::GetGuard(..) | OOp::SetGuard(..) | OOp::ArrGet(..) | OOp::ArrSet(..) | OOp::ArrGetD(..) | OOp::ArrGetShr(..) | OOp::ArrGetDN(..) | OOp::ArrGetIN(..) | OOp::ArrGetFN(..) | OOp::ArrSetD(..) | OOp::ArrGetV(..) | OOp::ArrSetV(..) | OOp::ArrIter { .. } | OOp::ArrPush(..) | OOp::ArrGetF(..) | OOp::ArrSetF(..) | OOp::ArrPushF(..) | OOp::NewArrF(_) | OOp::NewLit(..) | OOp::NewInst { .. } | OOp::InstGet { proven: false, .. } | OOp::InstSet { proven: false, .. } | OOp::InstDef { proven: false, .. } | OOp::InstDef { named: true, .. } | OOp::GetM(..) | OOp::LoadM(..) | OOp::CallM(..) | OOp::BorrowSet(..) | OOp::CallMD(..) | OOp::CallMF(..) | OOp::CallMDF(..) | OOp::CallNative(..) | OOp::CallNativeS(..) | OOp::StartsWithCat(..) | OOp::StartsWithCatM(..) | OOp::CallNativeSM(..) | OOp::StrFn(..) | OOp::Call { .. } | OOp::StrCharCode(..))
 }
 
 /// The LIR values the operation reads (locals are not LIR values: emit_gc keeps tagged locals in the frame).
@@ -2400,6 +2405,8 @@ pub fn operands(op: &OOp) -> Vec<LVal> {
         OOp::TaGet(a, b, ..) => vec![*a, *b],
         OOp::DvGet { o, off, le_val, .. } => [*o, *off].into_iter().chain(le_val.iter().copied()).collect(),
         OOp::ArrSet(a, b, c, _) | OOp::TaSet(a, b, c, _) | OOp::ArrSetD(a, b, c, _) | OOp::ArrSetV(a, b, c, _) | OOp::ArrSetF(a, b, c) => vec![*a, *b, *c],
+        OOp::SmallSetNew(_) => vec![],
+        OOp::SmallSetAdd(_, v) | OOp::SmallSetHas(_, v) => vec![*v],
         OOp::GetterStk(_, v, _) => vec![*v],
         OOp::NewArrF(vs) | OOp::NewLit(_, _, vs, _, _) | OOp::NewArrStk(vs, _, _) => vs.clone(),
         OOp::CallMaybe { f, this, args, .. } => std::iter::once(*f).chain(this.iter().copied()).chain(args.iter().copied()).collect(),
@@ -2665,6 +2672,9 @@ pub fn emit(op: &OOp, val: &dyn Fn(LVal) -> String, local: &dyn Fn(u32) -> Strin
         OOp::Cat(vs) if vs.is_empty() => "tsn2_sv(tsn2_str_empty())".into(),
         OOp::Cat(vs) => format!("tsn2_cat_n({}, (TsnV[]){{{}}})", vs.len(), vs.iter().map(|v| val(*v)).collect::<Vec<_>>().join(", ")),
         OOp::CatPart(t, v) => format!("{}({})", if *t { "tsn2_catstr" } else { "tsn2_catpart" }, val(*v)),
+        OOp::SmallSetNew(n) => format!("tsn2_local_set_new(S_[{n}])"),
+        OOp::SmallSetHas(n, v) => format!("tsn2_local_set_has(S_[{n}], {})", val(*v)),
+        OOp::SmallSetAdd(n, v) => format!("tsn2_local_set_add(S_[{n}], {})", val(*v)),
         OOp::IterHere(n, f, v) => format!("{f}(&I_[{n}], {})", val(*v)),
         OOp::IterHereKV(n, v, k) => format!("({{ static TsnKVC2 kvc_ TSN2_ICSEC; tsn2_get_iterator_kv_at(&I_[{n}], KV_[{n}], {}, \"{k}\", &kvc_); }})", val(*v)),
         OOp::TypeofIs(eq, t, v) => format!("{}{t}({})", if *eq { "" } else { "!" }, val(*v)),

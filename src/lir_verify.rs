@@ -418,6 +418,11 @@ impl Ck<'_> {
                 self.all("StartsWithCat part", parts, V);
                 res(self, "StartsWithCat", if site.is_some() { V } else { Bool })
             }
+            OOp::SmallSetNew(_) => res(self, "SmallSetNew", V),
+            OOp::SmallSetHas(_, v) | OOp::SmallSetAdd(_, v) => {
+                self.want("local Set key", *v, V);
+                res(self, "local Set result", V)
+            }
             OOp::CallNativeS(_, _, o, _, args) => {
                 self.want("CallNativeS receiver", *o, V);
                 self.all("CallNativeS argument", args, V);

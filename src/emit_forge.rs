@@ -220,6 +220,7 @@ struct Lower<'a> {
     cells: Option<StackSlot>,
     /// iteration records I_[n] (OOp::IterHere): a frame slot each
     iters: FxHashMap<u32, StackSlot>,
+    sets: FxHashMap<u32, StackSlot>,
     /// the function's mutable locals (scalar-replaced fields, module variables): builder variables
     locals: Vec<Variable>,
     thunks: Vec<String>,
@@ -267,7 +268,7 @@ impl<'a> Lower<'a> {
     fn run(f: &'a LFunc, strs: &'a Strings) -> R<Lowered> {
         precheck(f, strs)?;
         let fr = emit_gc::frame(f);
-        let mut l = Lower { f, strs, fr, m: Module::new(), refs: Default::default(), words: Default::default(), vals: vec![None; f.tys.len()], blocks: vec![], params: vec![], args: None, cells: None, iters: Default::default(), locals: vec![], thunks: vec![], thunked: vec![], hot: false, once: false, nullc: vec![false; f.tys.len()], sig_clash: None, gs: None };
+        let mut l = Lower { f, strs, fr, m: Module::new(), refs: Default::default(), words: Default::default(), vals: vec![None; f.tys.len()], blocks: vec![], params: vec![], args: None, cells: None, iters: Default::default(), sets: Default::default(), locals: vec![], thunks: vec![], thunked: vec![], hot: false, once: false, nullc: vec![false; f.tys.len()], sig_clash: None, gs: None };
         for i in f.blocks.iter().flat_map(|b| &b.insts) {
             if matches!(i.op, LOp::ConstUndef | LOp::ConstNull) {
                 l.nullc[i.dst as usize] = true;
@@ -3136,6 +3137,16 @@ impl<'a> Lower<'a> {
                 b.jump(join, &[y]);
                 b.switch_to_block(join);
                 r
+            }
+            OOp::SmallSetNew(n) | OOp::SmallSetHas(n, _) | OOp::SmallSetAdd(n, _) => {
+                let slot = *self.sets.entry(*n).or_insert_with(|| b.func.create_stack_slot(16, 8));
+                let rec = b.stack_addr(slot, 0);
+                match op {
+                    OOp::SmallSetNew(_) => self.rt(b, "tsn2_local_set_new", "p", 'v', &[rec])?,
+                    OOp::SmallSetHas(_, v) => self.rt(b, "tsn2_local_set_has", "pv", 'v', &[rec, self.v(*v)?])?,
+                    OOp::SmallSetAdd(_, v) => self.rt(b, "tsn2_local_set_add", "pv", 'v', &[rec, self.v(*v)?])?,
+                    _ => unreachable!(),
+                }
             }
             OOp::IterHere(n, f, v) => {
                 let slot = match self.iters.get(n) {

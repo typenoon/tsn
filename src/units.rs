@@ -74,6 +74,8 @@ fn lty_of(c: u8) -> Option<LTy> {
 mod getter;
 #[path = "lir_borrow.rs"]
 mod borrow;
+#[path = "lir_set.rs"]
+mod local_set;
 type Nothrow = rustc_hash::FxHashSet<hir::DeclId>;
 
 /// The direct callees of `f` the throws summary proved not to throw (sorted).
@@ -302,6 +304,9 @@ fn lower_fn(f: &mir::Func, p: &FuncPred, nothrow: &Nothrow, heat: u8) -> (lir::L
     super::lir_sink::run(&mut l);
     getter::run(&mut l, p);
     borrow::run(&mut l, &strs, p);
+    if p.local_sets {
+        local_set::run(&mut l);
+    }
     // Math.floor / ceil / trunc / round outside loops (predict.rs made them calls of the runtime's functions): inline where
     // the function's heat says so (predict_pspec.rs mathinl)
     // (`small`: a function a loop may run whose body is short — colord's `round(number, digits)` helper, called from
@@ -624,8 +629,12 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
     let mut temps = 0;
     if enabled {
         let bindings = super::mir_temps::builtins(mods, &funcs);
+        let local_sets = !super::acccount::guard_on() && !super::acccount::origin_on() && !std::env::var("TSN_V2_LOCAL_SET").is_ok_and(|v| v == "0");
         for f in &funcs {
             if let Some(p) = preds.funcs.get_mut(&f.id) {
+                p.local_sets = local_sets && getter::plain(f, p)
+                    && f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(&i.op, mir::Op::Global(k) if k == "Set")
+                        && matches!(p.insts.get(&i.dst), Some(predict::IPred::GPin)));
                 p.iter_literals = !forge && p.rest_iter && p.stack.is_empty() && !p.check && !p.dead_fn
                     && p.ctr_generic.is_none() && !f.is_init && f.gk == hir::GenKind::None
                     && f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, mir::Op::Prim(hir::Prim::GetIterator, _)));
@@ -728,9 +737,13 @@ pub fn audit_lir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Op
     );
     if report_temps {
         for (f, af) in funcs.iter().zip(&out) {
-            if !preds.funcs.get(&f.id).is_some_and(|p| p.iter_literals || !p.getters.is_empty() || !p.borrows.is_empty() || p.borrow_set.is_some()) { continue; }
+            if !preds.funcs.get(&f.id).is_some_and(|p| p.local_sets || p.iter_literals || !p.getters.is_empty() || !p.borrows.is_empty() || p.borrow_set.is_some()) { continue; }
             for (b, depth) in af.lir.blocks.iter().zip(super::audit::lir_loop_depth(&af.lir)) {
                 for i in &b.insts {
+                    if matches!(i.op, lir::LOp::Opt(super::lir_opt::OOp::SmallSetNew(..))) {
+                        use super::mir_temps::{Kind, Note};
+                        temps.entry(f.id).or_default().push(Note { site: i.src, at: i.src, depth, kind: Kind::LocalSet, reason: None });
+                    }
                     if matches!(i.op, lir::LOp::Opt(super::lir_opt::OOp::GetterStk(..))) {
                         use super::mir_temps::{Kind, Note};
                         temps.entry(f.id).or_default().push(Note { site: i.src, at: i.src, depth, kind: Kind::Getter, reason: None });
