@@ -76,10 +76,61 @@ TSN2_FN void tsn2_coll_fill_iter(TsnColl2 *c, bool map, TsnV items) {
   }
 }
 
+#ifdef TSN2_ICUSEG
+// A private stepping entry paired with the original next. GetIterator has
+// already invoked @@iterator and cached the actual next (including getters).
+// Never substitute a wrapper, bound function, proxy, or replacement method.
+TSN2_VAR TsnV tsn2_segment_next;
+TSN2_VAR TsnV tsn2_segment_step;
+TSN2_FN TsnV __tsn2_icuseg_iter(TsnV next, TsnV step) {
+  if (!tsn2_segment_next && tsn2_isfn(next) && tsn2_isfn(step) && !getenv("TSN2_NO_SEGMENT_STEP")) {
+    tsn2_segment_next = next;
+    tsn2_segment_step = step;
+    tsn2_gc_root(&tsn2_segment_next);
+    tsn2_gc_root(&tsn2_segment_step);
+  }
+  return TSN2_UNDEF;
+}
+static inline bool tsn2_segment_plain(TsnV it) {
+  return tsn2_segment_next && TSN2_IT(it)->kind == TSN2_IT_GENERIC && TSN2_IT(it)->keys == tsn2_segment_next;
+}
+static inline bool tsn2_segment_advance(TsnV it, bool project) {
+  TsnV args[2] = { TSN2_IT(it)->src, tsn2_bool(project) };
+  TsnV v = tsn2_call(tsn2_segment_step, TSN2_UNDEF, 2, args);
+  if (tsn2_pend || v == TSN2_UNDEF) return false;
+  tsn2_iter_setcur(it, v);
+  return true;
+}
+#endif
+// lir_iter only projects when every use of the step value is a .segment
+// read. Retain the original getter and exception point for all other cases.
+TSN2_FN TsnV tsn2_iter_step_seg(TsnV it) {
+#ifdef TSN2_ICUSEG
+  if (tsn2_segment_plain(it)) {
+    if (TSN2_IT(it)->done) return TSN2_FALSE;
+    if (tsn2_segment_advance(it, true)) return TSN2_TRUE;
+    TSN2_IT(it)->done = 1; TSN2_IT(it)->cur = TSN2_UNDEF;
+    return TSN2_FALSE;
+  }
+#endif
+  return tsn2_bool(tsn2_iter_step_c(it));
+}
+TSN2_FN TsnV tsn2_iter_seg_field(TsnV it, TsnV v) {
+#ifdef TSN2_ICUSEG
+  if (tsn2_segment_plain(it) && tsn2_isstr(v)) return v;
+#else
+  (void)it;
+#endif
+  return tsn2_getc(v, "segment");
+}
+
 TSN2_FN bool tsn2_gen_plain(TsnV next, TsnV it);   // a generator object with the built-in `next` (tsn2_async.h)
 TSN2_FN bool tsn2_gen_step(TsnV g, TsnV *out);
 // IteratorStep: false when done or on a raised exception (the record is then done: no close follows)
 TSN2_FN bool tsn2_iter_generic_step(TsnV itv) {
+#ifdef TSN2_ICUSEG
+  if (tsn2_segment_plain(itv)) return tsn2_segment_advance(itv, false);
+#endif
   TsnV next = TSN2_IT(itv)->keys;
   if (!tsn2_iscallable(next)) { tsn2_bad_cb(next); return false; }
   if (tsn2_isfn(next) && tsn2_gen_plain(next, TSN2_IT(itv)->src)) {

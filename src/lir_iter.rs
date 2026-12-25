@@ -14,6 +14,7 @@ pub const MAX: u32 = 6;
 pub fn run(f: &mut LFunc, strs: &Strings) {
     spread_objs(f);
     kv_pairs(f);
+    segment_fields(f, strs);
     // (resumable bodies) the values a suspension keeps in the frame, and the records reaching them
     let kept: Option<rustc_hash::FxHashSet<super::lir::LVal>> = (f.gk != GenKind::None).then(|| {
         let live = super::emit_c::live_in(f);
@@ -242,6 +243,61 @@ fn kv_pairs(f: &mut LFunc) {
                 "tsn2_iter_close_quiet" if ren.contains_key(&x) => "tsn2_iter_close_quiet_pr",
                 other => other,
             };
+        }
+    }
+}
+
+/// A fresh iterator record whose sole IterValue is read as .segment (possibly via
+/// destructuring). Count every use, including exceptions and block arguments.
+/// Retain the coercion and the property read in place. The runtime projects only
+/// for the original SegmentIterator.next and otherwise runs the regular protocol.
+fn segment_fields(f: &mut LFunc, strs: &Strings) {
+    if !strs.list.iter().any(|k| k == "segment") {
+        return;
+    }
+    let mut uses = vec![0usize; f.tys.len()];
+    let mut allowed = vec![0usize; f.tys.len()];
+    let mut source = vec![None; f.tys.len()];
+    let mut steps = vec![0usize; f.tys.len()];
+    let mut values = vec![0usize; f.tys.len()];
+    let mut fresh = vec![false; f.tys.len()];
+    for v in super::emit_c::reads(f) {
+        uses[v as usize] += 1;
+    }
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        let LOp::Rt(name, xs) = &i.op else { continue };
+        let &[arg] = xs.as_slice() else { continue };
+        let v = arg as usize;
+        match *name {
+            "tsn2_get_iterator" => fresh[i.dst as usize] = true,
+            "tsn2_iter_step" => { steps[v] += 1; allowed[v] += 1; }
+            "tsn2_iter_value" => { values[v] += 1; allowed[v] += 1; source[i.dst as usize] = Some((arg, false)); }
+            "tsn2_iter_close" | "tsn2_iter_close_quiet" => allowed[v] += 1,
+            "tsn2_require_obj_coercible" => source[i.dst as usize] = Some((arg, true)),
+            _ => {}
+        }
+    }
+    let mut projected = vec![false; f.tys.len()];
+    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        let (LOp::GetIC(_, obj, key) | LOp::Opt(OOp::GetM(_, obj, key))) = i.op else { continue };
+        if strs.list[key as usize] != "segment" || uses[obj as usize] != 1 {
+            continue;
+        }
+        let Some((mut it, coercion)) = source[obj as usize] else { continue };
+        if coercion {
+            if uses[it as usize] != 1 { continue; }
+            let Some((record, false)) = source[it as usize] else { continue };
+            it = record;
+        }
+        let n = it as usize;
+        if fresh[n] && steps[n] == 1 && values[n] == 1 && uses[n] == allowed[n] {
+            projected[n] = true;
+            i.op = LOp::Rt("tsn2_iter_seg_field", vec![it, obj]);
+        }
+    }
+    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let LOp::Rt(name @ "tsn2_iter_step", args) = &mut i.op && projected[args[0] as usize] {
+            *name = "tsn2_iter_step_seg";
         }
     }
 }
