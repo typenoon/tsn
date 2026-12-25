@@ -371,8 +371,27 @@ TSN2_FN TsnV tsn2_coll_fast_record(TsnV v) {
   }
   return TSN2_UNDEF;
 }
+// Only the intrinsic @@iterator can use the implicit array cursor.
+// tsn2_iter_method does not run getters and rereads the data slot on each
+// lookup. On a miss, GetIterator must run the full protocol exactly once.
+TSN2_NATIVE(tsn2_arr_values);  // tsn2_lib2.h
+static inline bool tsn2_array_iter_plain(TsnV v) {
+  return tsn2_iter_method(v, tsn2_k_symiter) == tsn2_arr_values;
+}
+// A dense stack literal whose only observer is this iterator. Even in
+// diagnostic modes that allow an unexpected prototype write, never give
+// user code a reference into the frame. The method check runs no JS.
+TSN2_FN TsnV tsn2_get_iterator_lit_at(TsnIter2 *it, TsnV v) {
+  if (tsn2_array_iter_plain(v)) {
+    TsnV r = tsn2_iter_init(it, v, TSN2_IT_ARRAY);
+    it->stk = 1;
+    return r;
+  }
+  TsnArr2 *a = (TsnArr2 *)tsn2_o(v);
+  return tsn2_iter_generic_in(it, tsn2_arr_slice_new(a, 0, a->len));
+}
 TSN2_FN TsnV tsn2_get_iterator(TsnV v) {
-  if (tsn2_isarr(v)) return tsn2_iter_new(v, TSN2_IT_ARRAY);
+  if (tsn2_isarr(v)) return tsn2_array_iter_plain(v) ? tsn2_iter_new(v, TSN2_IT_ARRAY) : tsn2_iter_generic(v);
   if (tsn2_isstr(v)) return tsn2_iter_new(v, TSN2_IT_STRING);
   if (tsn2_isobj(v)) {
     if (tsn2_o(v)->hc == tsn2_gen_hc && tsn2_gen_iter_plain()) return tsn2_iter_new(v, TSN2_IT_GEN);
@@ -396,7 +415,7 @@ TSN2_FN __attribute__((noinline)) TsnV tsn2_get_iterator_other(TsnIter2 *it, Tsn
     TsnHC2 *h = tsn2_o(v)->hc;
     if (h == tsn2_gen_hc && tsn2_gen_iter_plain()) { TsnV r = tsn2_iter_init(it, v, TSN2_IT_GEN); it->stk = 1; return r; }
 #ifdef TSN2_MULTI
-    if (h == tsn2_arr_root || h->kind == TSN2_K_ARRAY) { TsnV r = tsn2_iter_init(it, v, TSN2_IT_ARRAY); it->stk = 1; return r; }
+    if ((h == tsn2_arr_root || h->kind == TSN2_K_ARRAY) && tsn2_array_iter_plain(v)) { TsnV r = tsn2_iter_init(it, v, TSN2_IT_ARRAY); it->stk = 1; return r; }
 #endif
     TsnV ci = tsn2_coll_fast_record(v);
     if (ci != TSN2_UNDEF) { TsnV r = tsn2_iter_init(it, ci, TSN2_IT_COLL); it->stk = 1; return r; }
@@ -409,7 +428,7 @@ TSN2_FN __attribute__((noinline)) TsnV tsn2_get_iterator_other(TsnIter2 *it, Tsn
 static inline __attribute__((always_inline)) TsnV tsn2_get_iterator_at(TsnIter2 *it, TsnV v) {
   if (tsn2_isobj(v)) {
     TsnHC2 *h = tsn2_o(v)->hc;
-    if (h == tsn2_arr_root || h->kind == TSN2_K_ARRAY) { TsnV r = tsn2_iter_init(it, v, TSN2_IT_ARRAY); it->stk = 1; return r; }
+    if ((h == tsn2_arr_root || h->kind == TSN2_K_ARRAY) && tsn2_array_iter_plain(v)) { TsnV r = tsn2_iter_init(it, v, TSN2_IT_ARRAY); it->stk = 1; return r; }
   }
   return tsn2_get_iterator_other(it, v);
 }

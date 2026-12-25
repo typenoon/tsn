@@ -179,12 +179,6 @@ fn uses<'a>(f: &'a Func, p: Option<&FuncPred>) -> (FxHashMap<ValId, Vec<U<'a>>>,
         }
         u.entry(v).or_default().push(k)
     };
-    // lir_iter.rs: the first ITER_HERE iteration records of a function that is not resumable are in its C frame
-    let here: FxHashSet<ValId> = if f.gk == super::hir::GenKind::None {
-        f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::Prim(Prim::GetIterator | Prim::ForInKeys, _))).take(super::lir_iter::MAX as usize).map(|i| i.dst).collect()
-    } else {
-        FxHashSet::default()
-    };
     const BUILTIN: &[&str] = &["Array", "Object", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Error", "TypeError", "RangeError", "Promise", "ArrayBuffer", "DataView", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigInt64Array", "BigUint64Array", "Function", "String", "Number", "Boolean"];
     let builtin: FxHashSet<ValId> = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(&i.op, Op::Global(g) if BUILTIN.contains(&g.as_str()))).map(|i| i.dst).collect();
     for b in &f.blocks {
@@ -216,14 +210,10 @@ fn uses<'a>(f: &'a Func, p: Option<&FuncPred>) -> (FxHashMap<ValId, Vec<U<'a>>>,
                 }
                 // (a prototype is held by the hidden class: shared, on the heap)
                 Op::NewArr(xs) => xs.iter().for_each(|x| add(*x, U::Store(d, None))),
-                // the record of for-of / for-in / array destructuring in the C frame (lir_iter.rs: the first ITER_HERE of a
-                // function that is not resumable): it holds the iterated object; steps read its elements
-                // (for-in keys of an object that is not a plain one of a class without enumerable prototype keys go into a heap
-                // record: tsn2_syn.h tsn2_forin_keys_at)
-                Op::Prim(Prim::GetIterator, xs) if xs.len() == 1 && here.contains(&d) => {
-                    add(xs[0], U::Copy(d));
-                    add(xs[0], U::Acc);
-                }
+                // A custom @@iterator can retain its receiver even when its
+                // record is in the caller's frame. Arbitrary literals in the
+                // opt-in analysis can also acquire an own method.
+                Op::Prim(Prim::GetIterator, xs) => xs.iter().for_each(|x| add(*x, U::Esc("iterator"))),
                 Op::Prim(Prim::IterStep | Prim::ForInStep | Prim::IterClose | Prim::IterCloseQuiet, xs) if xs.len() == 1 => add(xs[0], U::Ok),
                 Op::Prim(Prim::IterValue | Prim::IterNextOrUndef, xs) if xs.len() == 1 => add(xs[0], U::Load(d, None)),
                 // (the rest of the values go into a new array)

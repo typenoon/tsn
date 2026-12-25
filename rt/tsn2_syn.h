@@ -198,6 +198,7 @@ TSN2_FN bool tsn2_iter_generic_step(TsnV itv);       // tsn2_iter_lib.h
 TSN2_FN void tsn2_iter_generic_close(TsnV itv);      // tsn2_iter_lib.h
 TSN2_FN TsnV tsn2_get_iterator(TsnV v);              // defined in tsn2_async.h (inlines tsn2_gen_proto_plain)
 TSN2_HOT TsnV tsn2_get_iterator_at(TsnIter2 *it, TsnV v);
+TSN2_FN TsnV tsn2_get_iterator_lit_at(TsnIter2 *it, TsnV v);
 TSN2_FN void tsn2_iter_setcur(TsnV itv, TsnV v) { TsnIter2 *it = TSN2_IT(itv); it->cur = v; if (!it->stk && tsn2_isheapv(v)) tsn2_wb(&it->cur); }
 // IteratorStep: may collect (a getter on the prototype for a hole, a new string, HasProperty); the caller re-derives
 // the record from its own rooted value
