@@ -13,7 +13,9 @@ TSN2_FN TsnV tsn2_rest_args(int argc, const TsnV *argv, int from) {
 // the same into the entry's stack buffer k (TSN2_STK_DECL(.., 12): 8 elements) when the array is only read (src/lir.rs
 // rest_local); more arguments: the heap
 TSN2_FN TsnV tsn2_rest_args_stk(int argc, const TsnV *argv, int from, uint64_t *k) {
-  if (argc - from > 8) return tsn2_rest_args(argc, argv, from);
+  // A diagnostic-only prototype write can make iteration expose the
+  // receiver. Retain the identity of this array across all later uses.
+  if (argc - from > 8 || tsn2_cw_counting) return tsn2_rest_args(argc, argv, from);
   return argc > from ? tsn2_new_arr_stk(k, 8, (uint32_t)(argc - from), argv + from) : tsn2_new_arr_stk(k, 8, 0, NULL);
 }
 

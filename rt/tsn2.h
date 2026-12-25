@@ -134,7 +134,15 @@ TSN2_VAR int tsn2_exit_code;
 TSN2_VAR bool tsn2_pend;            // an exception is pending (tsn2_exc.h)
 TSN2_VAR TsnV tsn2_exc_val;         // the pending exception
 TSN2_FN void tsn2_fnlen_init(void);  // tsn2_fnlen.h
-TSN2_FN void tsn2_start(int argc, char **argv) { (void)argc; (void)argv; tsn2_init_protos(); tsn2_init_exc(); tsn2_fnlen_init(); }
+// Decide once, before any rest arrays can be placed in active frames.
+// Counting permits unpredicted prototype writes, including @@iterator.
+TSN2_VAR bool tsn2_cw_counting;
+TSN2_FN void tsn2_start(int argc, char **argv) {
+  (void)argc; (void)argv;
+  const char *count = getenv("TSN2_CLOSED_COUNT");
+  tsn2_cw_counting = count && *count == '1';
+  tsn2_init_protos(); tsn2_init_exc(); tsn2_fnlen_init();
+}
 TSN2_FN void tsn2_gc_report(void); TSN2_FN void tsn2_exit_reports(void); TSN2_FN void tsn2_exit_reports_from(bool sig);   // tsn2_fncnt.h
 // after the module bodies: the event loop (tsn2_async.h), then exit
 TSN2_VAR int (*tsn2_exit_hook)(int code);

@@ -12,8 +12,7 @@ TSN2_VAR uint64_t tsn2_cw_hits;
 TSN2_FN TSN2_RCOLD void tsn2_cw_report(void) { fprintf(stderr, "tsn: closed world: %llu computed-key reads yielded a built-in prototype, the global object or a defining built-in\n", (unsigned long long)tsn2_cw_hits); }
 TSN2_FN __attribute__((noinline, cold)) void tsn2_cw_hit(TsnV k) {
   if (!tsn2_cw_on || tsn2_sealon) return;   // (sealed: reads are allowed)
-  const char *e = getenv("TSN2_CLOSED_COUNT");
-  if (e && *e == '1') { if (!tsn2_cw_hits++) atexit(tsn2_cw_report); return; }
+  if (tsn2_cw_counting) { if (!tsn2_cw_hits++) atexit(tsn2_cw_report); return; }
   const char *ks = tsn2_isstr(k) ? tsn2_str_cstr(tsn2_s(k)) : "(not a string)";
   fprintf(stderr, "tsn: this program read a built-in prototype, the global object or a defining built-in through a computed key "
                   "(o[k] with k = \"%s\": __proto__ / constructor.prototype / globalThis / defineProperty ...); it was compiled assuming "
@@ -30,8 +29,7 @@ TSN2_FN TSN2_RCOLD void tsn2_cw_greport(void) { fprintf(stderr, "tsn: closed wor
 TSN2_FN __attribute__((noinline, cold)) void tsn2_cw_gwrite(TsnV o, TsnV k) {
   (void)o;
   if (!tsn2_cw_on || !tsn2_cw_ck) return;   // (sealed: tsn2_seal_write)
-  const char *e = getenv("TSN2_CLOSED_COUNT");
-  if (e && *e == '1') { if (!tsn2_cw_ghits++) atexit(tsn2_cw_greport); return; }
+  if (tsn2_cw_counting) { if (!tsn2_cw_ghits++) atexit(tsn2_cw_greport); return; }
   const char *ks = tsn2_isstr(k) ? tsn2_str_cstr(tsn2_s(k)) : "(a computed key or several)";
   fprintf(stderr, "tsn: this program changed a built-in global object (Math, JSON, a constructor, ...) through a computed key "
                   "(o[k] = v with k = \"%s\"); it was compiled assuming it never does. Build it with TSN_V2_OPT=-closed\n", ks);
@@ -193,8 +191,7 @@ TSN2_FN __attribute__((noinline, cold)) void tsn2_seal_write(TsnObj2 *p, TsnStr2
   if (!ok && !def) { pw[0] = '='; ok = tsn2_seal_listed(tsn2_seal_exc, pw); }
   free(pw);
   if (!ok || lib) {
-    const char *c = getenv("TSN2_CLOSED_COUNT");
-    if (lib || (c && *c == '1')) {
+    if (lib || tsn2_cw_counting) {
       size_t m = l + strlen(op) + 16;
       char *t = (char *)malloc(m);
       snprintf(t, m, "%s (%s%s)", w, op, lib ? ", lib init" : "");
