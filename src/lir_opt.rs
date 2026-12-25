@@ -602,7 +602,7 @@ const RE_SHARED_NATIVES: [(&str, &str); 4] = [
 /// runtime calls directly (StrNative / StrMaybe of RE_SHARED_NATIVES): no code can see the object, so one per site serves
 /// every evaluation, its lastIndex set to 0 each time (tsn2_regexp_lit1) — the allocation and the first touches of a new
 /// object per call are gone (minimatch's `s.replace(/…/g, "$1")` chains).
-fn re_shared(m: &mir::Func, pred: &super::predict::FuncPred) -> FxHashSet<mir::ValId> {
+fn re_shared(m: &mir::Func, pred: &super::predict::FuncPred, dropped: &FxHashSet<mir::ValId>) -> FxHashSet<mir::ValId> {
     use std::cell::RefCell;
     let mut lits: FxHashSet<mir::ValId> = FxHashSet::default();
     let mut ok: FxHashSet<mir::ValId> = FxHashSet::default();
@@ -641,6 +641,9 @@ fn re_shared(m: &mir::Func, pred: &super::predict::FuncPred) -> FxHashSet<mir::V
                 && !args[1..].contains(&a0)
                 && matches!(k.as_str(), "replace" | "replaceAll" | "match" | "search")
                 && let Some(IPred::StrNative(f) | IPred::StrMaybe(f)) = pred.insts.get(&i.dst)
+                // Only CallNativeS unshares a literal on a receiver miss.
+                // A method loaded before its arguments can keep its argument.
+                && mv.is_none_or(|x| dropped.contains(&x))
                 && RE_SHARED_NATIVES.iter().any(|r| r.0 == *f)
             {
                 ok.insert(a0);
@@ -744,7 +747,7 @@ pub(super) fn start(s: &mut Sp) {
     let pred = s.pred;
     s.opt.lits = super::lir_lit::plan(m, pred);
     s.opt.mload = super::lir_mload::plan(m, pred);
-    s.opt.re_shared = re_shared(m, pred);
+    s.opt.re_shared = re_shared(m, pred, &s.opt.mload);
     s.opt.rx_caps = super::re_pred::caps_plan(m, &|dst, f| matches!(pred.insts.get(&dst), Some(IPred::StrMaybe(g) | IPred::StrNative(g)) if *g == f));
     for (&v, ip) in &pred.insts {
         if let IPred::TempNew(_, len) = ip {
@@ -1874,7 +1877,7 @@ pub(super) fn inst(s: &mut Sp, i: &mir::Inst) -> bool {
         }
         // (a class-tested native whose method load was emitted — code runs between it and the call: the load tested the
         // receiver, LoadMK::Test)
-        (Op::CallMethod(o, k, args, Some(m)), Some(IPred::StrMaybe(f) | IPred::DateMaybe(f))) if !native_prim(f) && super::lir_mload::loaded(s, Some(*m)).is_some() => {
+        (Op::CallMethod(o, k, args, Some(m)), Some(IPred::StrMaybe(f) | IPred::DateMaybe(f))) if super::lir_mload::loaded(s, Some(*m)).is_some() => {
             let mv = super::lir_mload::loaded(s, Some(*m)).unwrap();
             let ov = s.to(*o, LTy::V);
             let a: Vec<LVal> = args.iter().map(|&x| s.to(x, LTy::V)).collect();
@@ -1884,7 +1887,7 @@ pub(super) fn inst(s: &mut Sp, i: &mir::Inst) -> bool {
             after(s, i.dst);
             true
         }
-        (Op::CallMethod(o, k, args, m), Some(IPred::StrMaybe(f) | IPred::DateMaybe(f))) if native_prim(f) || super::lir_mload::loaded(s, *m).is_none() => {
+        (Op::CallMethod(o, k, args, m), Some(IPred::StrMaybe(f) | IPred::DateMaybe(f))) if super::lir_mload::loaded(s, *m).is_none() => {
             let ov = s.to(*o, LTy::V);
             let a: Vec<LVal> = args.iter().map(|&x| s.to(x, LTy::V)).collect();
             let site = s.site();
@@ -3088,12 +3091,6 @@ pub fn native_test(f: &str) -> &'static str {
     } else {
         "tsn2_isstr"
     }
-}
-
-/// a CallNativeS native whose test admits primitives only (a string, a number): the receiver has no own key, so the test at
-/// the call sees what the method's [[Get]] saw
-pub fn native_prim(f: &str) -> bool {
-    matches!(native_test(f), "tsn2_isstr" | "tsn2_isnum")
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

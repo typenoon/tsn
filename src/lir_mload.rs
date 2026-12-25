@@ -28,10 +28,10 @@ pub(super) fn plan(m: &mir::Func, p: &FuncPred) -> FxHashSet<ValId> {
         let unread = match p.insts.get(&i.dst) {
             Some(IPred::Direct(_)) => p.pure_loads.contains(&i.dst),
             // (receivers proven arrays / strings / the Math object, the built-in method never replaced)
-            // (a class test of an object that may own the key: the test would be at the call, after the arguments; the
-            // load is dropped only when nothing lies between, below)
-            Some(IPred::StrMaybe(f)) => super::lir_opt::native_prim(f),
             Some(IPred::ArrF64 | IPred::ArrPush | IPred::ArrIter(_) | IPred::StrNative(_) | IPred::GNative(_) | IPred::MathFn(_) | IPred::MathFnV(_) | IPred::StrCharCode | IPred::StrCharCodeI32 | IPred::StrElemIn) => true,
+            // A guarded native can miss even if the successful test admits
+            // primitives only. Keep the lookup before an effectful argument
+            // for getters, nullish receivers and methods that can change.
             _ => false,
         };
         if unread {
@@ -125,7 +125,7 @@ pub(super) fn inst(s: &mut Sp, i: &mir::Inst) -> bool {
             // (a prediction of any kind, or an index key: as the read of a property would be)
             let pic = !super::predict::is_index_key(k);
             let mk = match call_pred(s, i.dst) {
-                Some(IPred::StrMaybe(f) | IPred::DateMaybe(f)) if !super::lir_opt::native_prim(f) => LoadMK::Test(super::lir_opt::native_test(f)),
+                Some(IPred::StrMaybe(f) | IPred::DateMaybe(f)) => LoadMK::Test(super::lir_opt::native_test(f)),
                 _ if s.pred.str_recv.contains(&i.dst) => LoadMK::Str,
                 _ => LoadMK::Plain,
             };
