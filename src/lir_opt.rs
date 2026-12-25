@@ -925,9 +925,10 @@ pub(super) fn conv(s: &mut Sp, l: LVal, want: LTy) -> LVal {
 fn to_rep(s: &mut Sp, v: mir::ValId, want: LTy) -> LVal {
     let l = s.map[v as usize];
     if s.ty_of(l) == LTy::V && want != LTy::V && rep(s, v) != Rep::V {
+        // This use may be conditional. Only an unbox at the definition (after)
+        // can replace the original mapping for all uses, including other paths.
         let r = rep_lty(rep(s, v));
         let u = push(s, r, OOp::Unbox(r, l));
-        s.map[v as usize] = u; // later uses see the unboxed value
         return s.conv(u, want);
     }
     s.conv(l, want)
@@ -3311,6 +3312,37 @@ mod number_tests {
                 assert!(l.blocks[0].insts.iter().any(|i| matches!(i.op, LOp::Opt(OOp::CallNative(..)))));
             }
         }
+    }
+
+    #[test]
+    fn conditional_unbox_does_not_replace_a_value_at_the_join() {
+        let inst = |dst, op| Inst { dst, op, exc: Exc::None, hint: HTy::Other, src: 0 };
+        let slot = DeclId(2);
+        // The module slot is boxed, but the value at this load is a known integer.
+        let m = Func {
+            id: DeclId(1), name: String::new(), nparams: 1, tys: vec![MTy::V; 4],
+            blocks: vec![
+                Block { params: vec![], insts: vec![inst(0, Op::Param(0)), inst(1, Op::LoadModVar(slot))],
+                    term: Term::Branch(0, 1, vec![], 2, vec![]) },
+                Block { params: vec![], insts: vec![inst(2, Op::Global("Number".into())),
+                    inst(3, Op::CallMethod(2, "isFinite".into(), vec![1], None))], term: Term::Jump(2, vec![]) },
+                Block { params: vec![], insts: vec![], term: Term::Return(1) },
+            ],
+            is_init: false, kind: FnKind::Arrow, rest: false, inst_hint: 0, length: 1, ncaptures: 0, gk: Default::default(), locs: vec![],
+        };
+        let mut p = FuncPred::none(&m);
+        p.sig.params[0] = Rep::Bool;
+        p.reps[0] = Rep::Bool;
+        p.mods.insert(slot, Rep::V);
+        p.reps[1] = Rep::I32;
+        p.reps[3] = Rep::Bool;
+        p.insts.insert(2, IPred::GPin);
+        p.insts.insert(3, IPred::GNative("tsn2_number_isfinite"));
+        let l = crate::lir::specialize(&m, &mut Strings::default(), &p, &Default::default());
+        crate::lir_verify::check(&l).unwrap();
+        let load = l.blocks[0].insts.iter().find(|i| matches!(i.op, LOp::LoadMod(d) if d == slot)).unwrap().dst;
+        assert!(l.blocks[1].insts.iter().any(|i| matches!(i.op, LOp::Opt(OOp::Unbox(LTy::I32, v)) if v == load)));
+        assert!(matches!(l.blocks[2].term, crate::lir::LTerm::Return(v) if v == load));
     }
 
     #[test]
