@@ -870,6 +870,10 @@ pub fn analyze(mods: &[hir::Module], lir: &AuditLir, project_root: &str, opts: &
                         ("temp-elided", format!("Moved {object} into the C frame of `{}`", f.name),
                         "Every direct reader is synchronous and only accesses the length or dense elements.",
                         "No source change needed."),
+                    None if matches!(note.kind, crate::mir_temps::Kind::PartialArray | crate::mir_temps::Kind::PartialRecord) =>
+                        ("temp-guarded", format!("Delayed {object} in `{}` until a path needs it", f.name),
+                        "Fixed own reads can use the initial values until an operation needs the real object. Later reads use that same object.",
+                        "No source change needed."),
                     None if note.kind == crate::mir_temps::Kind::LocalSet =>
                         ("temp-guarded", format!("Kept {object} local in `{}` until a second distinct key", f.name),
                         "Only built-in has and discarded add calls use this Set. A second distinct key creates an ordinary table.",

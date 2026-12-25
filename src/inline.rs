@@ -1023,9 +1023,7 @@ pub fn replace_uses(f: &mut Func, repl: &FxHashMap<ValId, ValId>) {
     }
 }
 
-/// Empty the blocks no path from the entry reaches (the continuation of a callee that always throws, and what only it
-/// reaches): their values may name parameters of blocks without predecessors, which nothing defines.
-pub(super) fn clear_unreachable(f: &mut Func) {
+pub(super) fn reachable_blocks(f: &Func) -> Vec<bool> {
     let mut seen = vec![false; f.blocks.len()];
     let mut stack = vec![0 as BlockId];
     seen[0] = true;
@@ -1037,6 +1035,13 @@ pub(super) fn clear_unreachable(f: &mut Func) {
             }
         }
     }
+    seen
+}
+
+/// Empty the blocks no path from the entry reaches (the continuation of a callee that always throws, and what only it
+/// reaches): their values may name parameters of blocks without predecessors, which nothing defines.
+pub(super) fn clear_unreachable(f: &mut Func) {
+    let seen = reachable_blocks(f);
     for (b, s) in f.blocks.iter_mut().zip(seen) {
         if !s {
             *b = Block { params: Vec::new(), insts: Vec::new(), term: Term::Unreachable };

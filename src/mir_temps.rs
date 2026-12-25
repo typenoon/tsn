@@ -14,7 +14,7 @@ mod check;
 mod optional;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind { Array, Record, F32, F64, OptionalRecord, IterArray, Getter, BorrowArray, GuardedArray, LocalSet }
+pub enum Kind { Array, Record, F32, F64, OptionalRecord, IterArray, Getter, BorrowArray, GuardedArray, LocalSet, PartialArray, PartialRecord }
 
 pub fn on() -> bool {
     !std::env::var("TSN_V2_NO_TEMP").is_ok_and(|v| v == "1")

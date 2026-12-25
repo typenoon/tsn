@@ -483,6 +483,25 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
     super::assume::insert(&mut funcs);
     // opt seal: the program's patches of built-ins in plain sight (src/predict_seal.rs), for the solve and main
     predict::seal::set_table(if opts.seal { &funcs[..] } else { &[] }, mods);
+    // Rewrite before the first solve. The new allocation sites and their joins must be
+    // visible to prediction. Borrow checks and prototype patch discovery
+    // above need the original literal (e.g. Object.assign on a prototype).
+    let enabled = opts.sr && opts.alloc && !opts.stack && !opts.ek && super::mir_temps::on()
+        && !super::acccount::on() && !super::esccount::on();
+    let pea_sources = diagnostics.is_some().then(|| std::sync::Mutex::new(super::mir_pea::Sources::default()));
+    if enabled && super::assume::mode() == super::assume::M::Off
+        && !super::acccount::guard_on() && !super::acccount::origin_on()
+        && !std::env::var("TSN_V2_PEA").is_ok_and(|v| v == "0")
+    {
+        let dump = std::env::var_os("TSN_V2_PEA_DUMP").is_some();
+        let (arrays, records) = funcs.par_iter_mut().map(|f| super::mir_pea::run(f, dump, |f, lit| {
+            if let Some(sources) = &pea_sources { sources.lock().unwrap().record(f, lit); }
+        }))
+            .reduce(|| (0, 0), |(a, r), (x, y)| (a + x, r + y));
+        if std::env::var_os("TSN_V2_STATS").is_some() {
+            eprintln!("v2 pea: {arrays} arrays, {records} records");
+        }
+    }
     let need_early_preds = std::env::var_os("TSN_V2_TYPES_STATS").is_some()
         || std::env::var_os("TSN_V2_REACH").is_some_and(|v| !v.is_empty())
         || super::types::may_drop_proven();
@@ -624,8 +643,7 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
             eprintln!("v2 emptyobj: {ns} sites in {nf} functions");
         }
     }
-    let enabled = opts.sr && opts.alloc && !opts.stack && !opts.ek && super::mir_temps::on()
-        && !super::acccount::on() && !super::esccount::on();
+    let pea_sources = pea_sources.map(|s| s.into_inner().unwrap());
     let mut temps = 0;
     if enabled {
         let bindings = super::mir_temps::builtins(mods, &funcs);
@@ -638,7 +656,8 @@ fn prepare_mir(mods: &[hir::Module], roots: &predict::Roots, opts: predict::Opts
                 p.iter_literals = !forge && p.rest_iter && p.stack.is_empty() && !p.check && !p.dead_fn
                     && p.ctr_generic.is_none() && !f.is_init && f.gk == hir::GenKind::None
                     && f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, mir::Op::Prim(hir::Prim::GetIterator, _)));
-                let (updates, notes) = super::mir_temps::analyze(f, p, &bindings, diagnostics.is_some());
+                let (updates, mut notes) = super::mir_temps::analyze(f, p, &bindings, diagnostics.is_some());
+                if let Some(sources) = &pea_sources { sources.annotate(f, &mut notes); }
                 if !notes.is_empty() && let Some(map) = diagnostics.as_deref_mut() {
                     map.insert(f.id, notes);
                 }
