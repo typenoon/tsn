@@ -52,6 +52,8 @@ mod define;
 mod names;
 #[path = "hir_gwrite.rs"]
 pub mod gwrite;
+#[path = "hir_vm.rs"]
+mod vm;
 #[path = "hir_declpath.rs"]
 pub mod declpath;
 #[path = "hir_identity.rs"]
@@ -420,6 +422,8 @@ pub struct Lower<'c> {
     types: Option<bool>,
     shared: shared::Shared,
     bound: FxHashSet<&'static str>,
+    /// this file is the generated module of node:vm's scripts (hir_vm.rs)
+    vm: bool,
 }
 
 /// The name of a file in identities (declaration ids, unit names): where it is under the lib directory for the compiler's
@@ -624,6 +628,7 @@ pub fn lower_module(c: &mut Checker, file: P<SourceFile>, g: &Globals, module_va
         types: None,
         shared: Default::default(),
         bound: Default::default(),
+        vm: crate::vmscripts::is_script_file(file.file_name()),
     };
     // Module variables have storage from the start. Initialization checks use separate flags.
     let mut m = Module { path: file.file_name().to_string(), module_vars, ..Default::default() };
@@ -758,7 +763,14 @@ impl<'c> Lower<'c> {
             Kind::MetaProperty => Some(n),
             _ => None,
         };
+        // a name of a node:vm script's context reads the script's parameter (hir_vm.rs)
         if n.kind() == Kind::Identifier
+            && !n.parent().is_some_and(|p| skip_name(p) == Some(n))
+            && let Some(f) = self.vm_free(n)
+        {
+            let (owner, did) = (self.decl(f), self.decl(f.parameters()[0]));
+            self.capture(owner, did, stack);
+        } else if n.kind() == Kind::Identifier
             && !n.parent().is_some_and(|p| skip_name(p) == Some(n))
             && let Some(sym) = self.value_symbol(n)
             && let Some(d) = vars::value_decl(sym)
@@ -1155,6 +1167,9 @@ impl<'c> Lower<'c> {
     }
 
     fn resolve(&mut self, n: P<Node>) -> Res<Option<DeclId>> {
+        if self.vm_free(n).is_some() {
+            return Ok(None); // a name of a node:vm script's context (hir_vm.rs)
+        }
         if let Some((s, _)) = self.cts_binding(n) {
             return Ok(Some(self.decl(s)));
         }
@@ -1313,6 +1328,8 @@ impl<'c> Lower<'c> {
             Kind::PropertyAccessExpression | Kind::ElementAccessExpression if let Some(k) = self.const_enum_access(n) => k,
             Kind::Identifier => match n.text() {
                 "arguments" if let Some(k) = self.arguments_ref(n)? => k,
+                // a name of a node:vm script's context (hir_vm.rs); `undefined`, `NaN` and `Infinity` stay the constants below
+                name if global_constant(name).is_none() && let Some(f) = self.vm_free(n) => self.vm_read(n, f),
                 _ if let Some((o, k)) = self.ns_ref(n) => EK::Get(Box::new(o), k),
                 _ => match self.resolve(n)? {
                     Some(id) if self.module_funcs.contains(&id) => EK::FuncRef(id),
