@@ -128,3 +128,5 @@ settings and once with `TSN_V2_NO_TEMP=1`. Use `TSN_V2_STATS=1` to check
 the selected site count and compare results and thrown exceptions with
 the same input under Node. Static counts alone cannot show whether a site
 executed.
+
+For a literal that escapes on only some paths, see [partial escape analysis](pea.md).
