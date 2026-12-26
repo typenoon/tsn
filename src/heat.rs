@@ -103,7 +103,12 @@ pub fn unit_facts(d: DeclId) -> String {
     if !on("expect") {
         return String::new();
     }
-    table().read().unwrap().spans.get(&d).map(|v| format!("{v:?}")).unwrap_or_default()
+    // An unhinted function can now get an automatic branch expectation.
+    let t = table().read().unwrap();
+    if !t.inner.contains_key(&d) {
+        return "auto".into();
+    }
+    t.spans.get(&d).map(|v| format!("{v:?}")).unwrap_or_default()
 }
 
 /// The hinted branch direction of function `d` at source offset `off` (`@likely` / `@unlikely` whose line holds it).
