@@ -6388,8 +6388,37 @@ fn func_pred(g: &G, fi: u32, avs: &[AV], sig: Sig, sigs: &[Sig], names: &FxHashM
     let contract = if generic && !g.cls.init.contains_key(&fi) { None } else { contract::apply(g, fi, &mut insts, &mut pure_loads, &mut callee_sigs, sigs, &mut st) };
     let loop_depths: std::cell::OnceCell<Vec<u32>> = std::cell::OnceCell::new();
     let getter_sites = std::cell::OnceCell::new();
+    // An indexed read can yield an instance or undefined. A successful [[Get]] rules out
+    // undefined for that SSA value on normal paths. The read may use the generic fallback,
+    // so prove each field independently, including writability for stores.
+    let mut checked_reads = FxHashMap::<ValId, usize>::default();
+    let slot_dom = std::cell::OnceCell::new();
     let fm = f;   // (`f` is a value id inside the Construct arm)
     for (bi, b) in f.blocks.iter().enumerate() {
+        let has_handler = std::cell::OnceCell::new();
+        let mut inst_slot = |i: &mir::Inst, o: ValId, k: &str| {
+            let a = &avs[o as usize];
+            let write = matches!(i.op, Op::SetProp(..) | Op::Class(mir::ClassOp::DefineField, _));
+            if a.prim != P_UNDEF || !matches!(i.op, Op::GetProp(..) | Op::SetProp(..)) {
+                return class::inst_slot(g, fi, a, k, write);
+            }
+            let &[site] = a.objs.as_slice() else { return None };
+            if a.top || a.ext || is_gen(f) || !g.cls.inst.contains(&site) {
+                return None;
+            }
+            let (ct, slot, true) = class::inst_slot(g, fi, &AV::site(site), k, write)? else { return None };
+            if checked_reads.get(&o).is_some_and(|&prior| prior == bi || slot_dom.get_or_init(|| Dom::new(f)).dominates(prior, bi)) {
+                return Some((ct, slot, true));
+            }
+            // Block dominance alone cannot exclude an exceptional edge bypassing the read.
+            if write || !matches!(i.exc, mir::Exc::Ret)
+                || *has_handler.get_or_init(|| b.insts.iter().any(|j| matches!(j.exc, mir::Exc::To(..))))
+            {
+                return None;
+            }
+            checked_reads.insert(o, bi);
+            Some((ct, slot, false))
+        };
         for i in &b.insts {
             if insts.contains_key(&i.dst) {
                 continue;
@@ -6403,7 +6432,7 @@ fn func_pred(g: &G, fi: u32, avs: &[AV], sig: Sig, sigs: &[Sig], names: &FxHashM
                     _ => None,
                 };
                 if let Some((o, k)) = ik
-                    && let Some((ct, slot, proven)) = class::inst_slot(g, fi, &avs[o as usize], &k, matches!(i.op, Op::SetProp(..) | Op::Class(mir::ClassOp::DefineField, _)))
+                    && let Some((ct, slot, proven)) = inst_slot(i, o, &k)
                 {
                     insts.insert(i.dst, IPred::InstSlot(g.funcs[ct as usize].id, slot, proven));
                     if proven {
