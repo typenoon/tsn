@@ -3,7 +3,7 @@
 // did not see are a CompileError saying so; a module using SIMD is a CompileError too, so a program that ships a second
 // build without SIMD takes it. Not here: compileStreaming / instantiateStreaming (they reject), Tag / Exception /
 // promising / Suspending (absent), externref tables and globals. Memories, tables and globals live until the program ends.
-import { defineGlobal } from "./globals.ts";
+import { defineEcmaGlobal } from "./globals.ts";
 
 declare function __tsn2_wasm_init(runtimeError: unknown): void;
 declare function __tsn2_wasm_find(bytes: unknown): number | string | undefined;
@@ -387,4 +387,4 @@ for (const C of [Module, Instance, Table, Memory, Global]) {
 }
 for (const C of [CompileError, LinkError, RuntimeError]) put(WebAssembly, C.name, C, true);
 put(WebAssembly, Symbol.toStringTag, "WebAssembly", false);
-defineGlobal("WebAssembly", WebAssembly);
+defineEcmaGlobal("WebAssembly", WebAssembly);
