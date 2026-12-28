@@ -692,6 +692,7 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "tsrs_ast",
+ "tsrs_binder",
  "tsrs_checker",
  "tsrs_compiler",
  "tsrs_core",

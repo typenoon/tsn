@@ -4,7 +4,7 @@
 // an unbounded wait on equal values would block forever (refused); waitAsync settles the same way without blocking;
 // notify wakes no one (0).
 import { Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array } from "./bytes.ts";
-import { defineGlobal } from "./globals.ts";
+import { defineEcmaGlobal } from "./globals.ts";
 
 declare function __tsn2_is_view(v: unknown): boolean;
 declare function __tsn2_ta_ek(v: unknown): number;
@@ -135,4 +135,4 @@ for (const k of Object.keys(methods)) {
   Object.defineProperty(Atomics, k, { value: methods[k], writable: true, enumerable: false, configurable: true });
 }
 Object.defineProperty(Atomics, Symbol.toStringTag, { value: "Atomics", writable: false, enumerable: false, configurable: true });
-defineGlobal("Atomics", Atomics);
+defineEcmaGlobal("Atomics", Atomics);

@@ -76,7 +76,6 @@ const verify = process.argv[2] === '--check';
 const requested = process.argv.slice(verify ? 3 : 2).map(n => n.replace(/^node:/, ''));
 const unsupported = new Map([
   ['dgram', 'dgram.createSocket'], ['domain', 'domain.create'],
-  ['vm', 'vm.createContext'],
 ]);
 if (verify && (process.version !== 'v24.22.2' || process.platform !== 'linux' || process.arch !== 'x64'))
   throw Error('Run --check on Linux x64 Node v24.22.2');

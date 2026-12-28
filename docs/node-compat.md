@@ -41,7 +41,7 @@ node tools/node-compat/probe.mjs node:cluster node:wasi node:http2
 node tools/node-compat/probe.mjs --check
 ```
 
-The report distinguishes a build failure, a runtime error, a different result and a match. The check expects three explicit refusals for `dgram.createSocket`, `domain.create` and `vm.createContext`. It also checks that `sea.isSea()` returns true for the executable and false for the ordinary Node process. These are individual examples. Use the broader differential suite below for edge cases.
+The report distinguishes a build failure, a runtime error, a different result and a match. The check expects two explicit refusals, for `dgram.createSocket` and `domain.create`. It also checks that `sea.isSea()` returns true for the executable and false for the ordinary Node process. These are individual examples. Use the broader differential suite below for edge cases.
 
 ## Find a gap
 
@@ -102,6 +102,7 @@ The following TypeScript implementations adapt Node's JavaScript and use tsn's e
 | `test/reporters` | [Dot and LCOV reporters](https://github.com/nodejs/node/tree/v24.22.2/lib/internal/test_runner/reporter) | [dot and lcov](../tests/v2/v2_node_reporters.ts) consume events supplied by the caller. Use an async function for `for await`. The built-in test runner and other reporters are unavailable. |
 | `wasi` | [WASI host wrapper](https://github.com/nodejs/node/blob/v24.22.2/lib/wasi.js) | [A compiled WebAssembly guest](../tests/v2/v2_node_wasi.ts) reads arguments and environment and returns an exit code. The host provides only the two argument calls, the two environment calls and returning `proc_exit`. No directory preopens, custom descriptors or filesystem imports. |
 | `util` | [debounce](https://github.com/nodejs/node/blob/v24.22.2/lib/internal/util/debounce.js) and [throttle](https://github.com/nodejs/node/blob/v24.22.2/lib/internal/util/throttle.js) | [Timing tests](../tests/v2/v2_node_util_timing.ts) cover cancellation, queuing and errors. The port uses tsn timers and a Promise rejection handler, which can add a microtask. |
+| `node:vm` contexts and scripts known at compile time | [lib/vm.js](https://github.com/nodejs/node/blob/v24.22.2/lib/vm.js); completion values follow [V8's rewriter](https://github.com/nodejs/node/blob/v24.22.2/deps/v8/src/parsing/rewriter.cc) | [Contexts and name lookups](../tests/v2/v2_node_vm_context.ts) checks `createContext`, `isContext`, `DONT_CONTEXTIFY` globals, option errors, and code that is `this` or one identifier. [Literal scripts](../tests/v2/v2_node_vm_literal.ts) checks aliases of the API, free names, `var` and function declarations, `this`, completion values, strict stores, closures and globals only a script names. [Refusals](../tests/v2/v2_node_vm_refusals.ts) and [refused literals](../tests/v2/v2_node_vm_literal_refusals.ts) check that what is outside the subset throws `ERR_TSN_UNSUPPORTED` when it runs, and that strings given to other functions are left alone. [examples/jsdom](../examples/jsdom/README.md) builds unmodified jsdom 31.0.1 with `runScripts: "outside-only"` and matches Node's output. |
 
 ### Other APIs
 
