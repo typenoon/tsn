@@ -1,8 +1,10 @@
-// jsdom 31.0.1 under tsn: parse and query a page, change its DOM, dispatch events, and create a window with
+// jsdom 31.0.1 under tsn: parse and query a page, change its DOM, dispatch events, and run scripts in a window made by
 // `runScripts: "outside-only"` (jsdom makes that window with vm.createContext(vm.constants.DONT_CONTEXTIFY) and reads
 // each JavaScript global into it with vm.runInContext(globalName, window)). Prints the same as
 //   node --experimental-strip-types main.ts
-// See README.md. tsn has no engine to compile code at run time: in that window only `this` and single names run.
+// See README.md. Code given to node:vm here is a string literal or a template literal without substitutions, written at
+// the call: tsn compiles it with the program (it has no engine to compile code it only sees at run time, so even
+// "a" + "b" there would be refused when it runs).
 import * as vm from "node:vm";
 import { JSDOM, VirtualConsole } from "jsdom";
 
@@ -79,7 +81,7 @@ const html = `<!doctype html>
   dom.window.close();
 }
 
-// 3. A window with a context (runScripts: "outside-only")
+// 3. Scripts run in the window (runScripts: "outside-only")
 {
   const errors: string[] = [];
   const virtualConsole = new VirtualConsole();
@@ -88,14 +90,32 @@ const html = `<!doctype html>
   const ctx = dom.getInternalVMContext();
   const window = dom.window as any;
   console.log("context:", vm.isContext(ctx), "| globals:", ["Object", "Array", "JSON", "Promise", "Math"].map((n) => typeof window[n]).join(","));
-  console.log("window object:", vm.runInContext("this", ctx) === window, vm.runInContext("window", ctx) === window, vm.runInContext("globalThis", ctx) === window);
-  console.log("document:", vm.runInContext("document", ctx) === window.document, window.document.title);
-  console.log("built-ins:", ["Object", "Math", "parseInt"].map((n) => vm.runInContext(n, ctx) === window[n]).join(","));
-  window.total = 0;
-  window.document.addEventListener("click", (e: any) => (window.total += Number(e.target.closest("tr")?.dataset.id ?? 0)));
-  window.document.querySelector("[data-id='1003'] td").click();
+  console.log("document.title:", vm.runInContext("document.title", ctx));
+  console.log("rows:", vm.runInContext("document.querySelectorAll('#orders tbody tr').length", ctx));
+  vm.runInContext(
+    `var total = 0;
+    function addRow(id, merchant, amount) {
+      var tr = document.createElement("tr");
+      tr.dataset.id = String(id);
+      tr.innerHTML = "<td>" + id + "</td><td>" + merchant + "</td><td>" + amount.toFixed(2) + "</td><td>new</td>";
+      document.querySelector("#orders tbody").appendChild(tr);
+      total += amount;
+      return tr.dataset.id;
+    }`,
+    ctx,
+  );
+  console.log("from outside:", window.addRow(2001, "Dumpling Hut", 9.5), window.addRow(2002, "Juice Stand", 4.25), window.total);
+  console.log("in the window:", vm.runInContext("total === window.total && typeof addRow", ctx));
+  vm.runInContext(
+    `var clicks = [];
+    document.addEventListener("click", function (e) { clicks.push(e.target.dataset.id || e.target.tagName); });`,
+    ctx,
+  );
+  const added = window.document.querySelector("[data-id='2001']");
+  added.click();
   window.document.body.click();
-  console.log("total:", vm.runInContext("total", ctx));
+  console.log("clicks:", window.clicks.join(","));
+  console.log("window object:", vm.runInContext("this === window && globalThis === window", ctx));
   console.log("errors:", errors.length);
   dom.window.close();
 }

@@ -1,12 +1,14 @@
 // node:vm (v2 built-in module): Node 24's names (lib/vm.js). A tsn program has no JavaScript engine to compile code at
 // run time. Contexts are real objects: createContext marks an object as a context, and with vm.constants.DONT_CONTEXTIFY
 // it makes a new global object that carries the ECMAScript built-ins. tsn has a single realm, so these are the program's
-// own built-ins (`ctx.Array === Array`, where Node creates a second realm). The only code that runs is `this` or one
-// identifier (internal/vm_scripts.ts simple), which needs no compiler: it is what jsdom runs to set up a window. Any other
-// code throws ERR_TSN_UNSUPPORTED when its Script is made, as compileFunction and measureMemory do.
+// own built-ins (`ctx.Array === Array`, where Node creates a second realm). Code runs when the compiler saw its text: a
+// string literal given to runInContext / runInNewContext / runInThisContext / new Script / createScript is compiled with
+// the program (src/vmscripts.rs) and found here by its text. Code that is only `this` or one identifier runs whatever its
+// text (internal/vm_scripts.ts simple): it is what jsdom runs to set up a window. Any other code throws
+// ERR_TSN_UNSUPPORTED when its Script is made, as compileFunction and measureMemory do.
 import { codedTypeError, describeReceived, invalidArgInstance, invalidArgType, invalidArgValue, outOfRange } from "./internal/errors.ts";
 import { validateBoolean, validateObject, validateString } from "./internal/validators.ts";
-import { simple } from "./internal/vm_scripts.ts";
+import { globalObjects, scripts, simple } from "./internal/vm_scripts.ts";
 
 declare function __tsn2_unsupported(what: string): never;
 
@@ -141,6 +143,7 @@ export function createContext(contextObject: unknown = {}, options: unknown = {}
   if (microtaskMode === "afterEvaluate") __tsn2_unsupported("vm.createContext with microtaskMode 'afterEvaluate'");
   const context = contextObject === constants.DONT_CONTEXTIFY ? newGlobal() : (contextObject as object);
   contexts.add(context);
+  if (context !== contextObject) globalObjects.add(context);
   return context;
 }
 
@@ -186,8 +189,8 @@ export class Script {
       throw invalidArgInstance("options.cachedData", "Buffer, TypedArray, or DataView", o.cachedData);
     }
     validateBoolean(o.produceCachedData === undefined ? false : o.produceCachedData, "options.produceCachedData");
-    const run = simple(text);
-    if (run === undefined) __tsn2_unsupported("vm.Script of code that is not `this` or one identifier (run-time JavaScript compilation)");
+    const run = scripts.get(text) ?? simple(text);
+    if (run === undefined) __tsn2_unsupported("vm.Script of code that is neither `this` or one identifier nor a string literal tsn could compile (run-time JavaScript compilation)");
     this.#run = run;
   }
   runInThisContext(options?: unknown): unknown {

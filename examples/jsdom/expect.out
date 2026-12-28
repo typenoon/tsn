@@ -10,8 +10,10 @@ events: tbody:1001 body:TD | custom cancelled: true
 log: <li>clicked 1001</li>
 serialized length: 722
 context: true | globals: function,function,object,function,object
-window object: true true true
-document: true Orders
-built-ins: true,true,true
-total: 1003
+document.title: Orders
+rows: 3
+from outside: 2001 2002 13.75
+in the window: function
+clicks: 2001,BODY
+window object: true
 errors: 0

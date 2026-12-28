@@ -359,7 +359,12 @@ impl Lower<'_> {
     pub(super) fn this_expr(&mut self, n: P<Node>) -> Res<EK> {
         let file = self.file.file_name().to_string();
         let (scope, arrow) = this_scope(n);
-        Ok(match scope {
+        let vm = self.vm_this(n);
+        if let Some((f, true)) = vm {
+            let ctx = self.vm_ctx(f).k; // a node:vm script's own code (hir_vm.rs)
+            return Ok(self.vm_global_object(n, f, ctx));
+        }
+        let this = match scope {
             // module level: undefined (ESM); the initial module.exports (CommonJS, hir_cjs.rs)
             ThisScope::Module => self.cjs_this().unwrap_or(EK::Undef),
             ThisScope::Func(f) if is_derived_ctor(f) => EK::Class(ClassEK::CheckThis(Box::new(mk(EK::Read(self.var_of(this_id(&file, f))))))),
@@ -371,6 +376,10 @@ impl Lower<'_> {
                 _ => EK::Read(Var::Cell(ctor_ids(&file, c).1)),
             },
             ThisScope::Static(c) => EK::Read(self.var_of(class_fid(&file, c))),
+        };
+        Ok(match vm {
+            Some((f, _)) => self.vm_sloppy_this(f, this),
+            None => this,
         })
     }
 

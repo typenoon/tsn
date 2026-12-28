@@ -8,6 +8,7 @@ repository = "https://github.com/typenoon/tsn"
 [dependencies]
 tsrs_core = { git = "https://github.com/typenoon/tsrs.git", rev = "ec71d3e867fcce04594d9c84d36e4715dabd1d5a" }
 tsrs_ast = { git = "https://github.com/typenoon/tsrs.git", rev = "ec71d3e867fcce04594d9c84d36e4715dabd1d5a" }
+tsrs_binder = { git = "https://github.com/typenoon/tsrs.git", rev = "ec71d3e867fcce04594d9c84d36e4715dabd1d5a" }
 tsrs_vfs = { git = "https://github.com/typenoon/tsrs.git", rev = "ec71d3e867fcce04594d9c84d36e4715dabd1d5a" }
 tsrs_tsoptions = { git = "https://github.com/typenoon/tsrs.git", rev = "ec71d3e867fcce04594d9c84d36e4715dabd1d5a" }
 tsrs_compiler = { git = "https://github.com/typenoon/tsrs.git", rev = "ec71d3e867fcce04594d9c84d36e4715dabd1d5a" }

@@ -286,7 +286,7 @@ impl Lower<'_> {
                             // the name's own symbol is the literal's property: the variable is the shorthand's value symbol
                             let d = self.c.get_shorthand_assignment_value_symbol(Some(p)).and_then(|s| s.value_declaration().or(s.declarations().first().copied()));
                             match d {
-                                Some(d) if tsrs_ast::get_source_file_of_node(d).is_some_and(|f| f.file_name() == self.file.file_name()) && ns::ns_holder(d).is_none() => {
+                                Some(d) if tsrs_ast::get_source_file_of_node(d).is_some_and(|f| f.file_name() == self.file.file_name()) && ns::ns_holder(d).is_none() && self.vm_free(name).is_none() => {
                                     let v = self.var_of(self.decl(d));
                                     out.push(HStmt::Expr(mk(EK::Assign(Place::Var(v), None, Box::new(val)))));
                                 }

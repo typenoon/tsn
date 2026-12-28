@@ -185,6 +185,9 @@ TSN_MODULE_GRAPH_CHECK="$work/record" TSN_OUT="$work/sites/out.c" "$stage0" buil
 mv "$work/request.json" "$work/sites/"
 oracle=tools/fv/check_module_sites.mjs
 "$node" "$oracle" "$work"/project.*/request.json "$work/sites/request.json"
+# The module generated for node:vm's literal scripts is never written to disk,
+# so the source check above cannot read it. Compare its edges only.
+compare_graph tests/v2/v2_node_vm_literal.ts
 python3 - "$work/sites" <<'PY'
 import json, sys
 from pathlib import Path

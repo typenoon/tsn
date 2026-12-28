@@ -13,6 +13,11 @@ export type ModuleEdge = [
 
 const unresolved: Target = ["unresolved", null];
 
+// The registry that the generated module of node:vm's literal scripts imports
+// (VM_SCRIPTS_SPEC and VM_SCRIPTS_REGISTRY in src/nodelib.rs).
+const VM_SCRIPTS_SPEC = "tsn:vm-scripts";
+const VM_SCRIPTS_REGISTRY = "internal/vm_scripts";
+
 // tsrs_ast::Kind values pinned by the TSNS encoder.
 const IDENTIFIER = 79;
 const EXPORT_KEYWORD = 94;
@@ -135,7 +140,7 @@ export function resolveEdges(files: GraphFile[], fs: Fs, nodeLib: string): Modul
     for (const site of sites) {
       const targets = site.loader === "require" ? requires : site.probeSubpath ? subpaths : imports;
       const runtime = targets.get(site.text);
-      const builtin = builtinName(site.text);
+      const builtin = site.text === VM_SCRIPTS_SPEC ? VM_SCRIPTS_REGISTRY : builtinName(site.text);
       const source = edgeSource(
         site.loader === "require", allowRequire, runtime !== undefined, builtin !== undefined,
         site.kind === "dynamic" && site.text.startsWith("node:"), site.target !== NONE,

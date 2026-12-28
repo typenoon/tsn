@@ -1,10 +1,60 @@
-// The code node:vm can run (lib/node/vm.ts). A tsn program has no JavaScript engine, so this is only code that needs no
-// compiler: `this`, or one identifier, looked up in a context as V8 does.
+// The scripts node:vm can run (lib/node/vm.ts). A tsn program has no JavaScript engine, so the compiler compiles the code
+// it can see: a string literal given to vm.runInContext / runInNewContext / runInThisContext / new vm.Script /
+// vm.createScript. src/vmscripts.rs turns each one into a function of the context's global object and generates a module
+// (imported from here as "tsn:vm-scripts") that registers it under its exact text before the program runs. Of any other
+// text only `this` or one identifier runs (`simple`).
 import { ecmaGlobals } from "./globals.ts";
 
 declare function __tsn2_unsupported(what: string): never;
 
-// A name the context does not have reads the program's built-in of that name. A table, not globalThis[name]: reaching the
+type Run = (context: object, own: boolean) => unknown;   // own: the context is the program's own global object
+
+export const scripts = new Map<string, Run>();
+
+export function register(code: string, script: (context: object, free: (name: string, how: number) => unknown) => unknown): void {
+  scripts.set(code, (context, own) => script(context, (name, how) => free(context, own, name, how)));
+}
+
+// The global objects made for a context (vm.constants.DONT_CONTEXTIFY): a `var` is a property there, as it is of the
+// program's own global object. Of a contextified object it is one once it has a value: V8 keeps the declaration on the
+// global object behind it, which `declared` stands for.
+export const globalObjects = new WeakSet<object>();
+const declared = new WeakMap<object, Set<string>>();
+
+// A name that a script uses and its context does not have, nor is it a built-in the compiler knows. `how`: 0 a read, 1
+// typeof, 2 a store in strict code, 3 the declaration of a `var` or function, 4 a property of the global object
+// (`globalThis.Math`; the answer is that object); + 8 when Node's main context has a global of that name
+// (src/vmscripts.rs `how`).
+function free(context: object, own: boolean, name: string, how: number): unknown {
+  const kind = how % 8;
+  if (kind === 4) {
+    // (one of Node's main context only, or in every V8 context)
+    if (own || how < 8) __tsn2_unsupported(`vm: the global ${name} as a property of the global object`);
+    return context;
+  }
+  if (kind === 3) {
+    if (name in context || lacks(own, name, how)) return undefined;
+    if (own || globalObjects.has(context)) {
+      Object.defineProperty(context, name, { value: undefined, writable: true, enumerable: true, configurable: false });
+      return undefined;
+    }
+    let names = declared.get(context);
+    if (names === undefined) declared.set(context, (names = new Set()));
+    names.add(name);
+    return undefined;
+  }
+  if (declared.get(context)?.has(name)) return undefined;
+  if (lacks(own, name, how)) __tsn2_unsupported(`vm: the global ${name}, which this program does not have,`);
+  if (kind === 1) return undefined;
+  throw new ReferenceError(`${name} is not defined`);
+}
+
+// Node has the global and tsn does not
+function lacks(own: boolean, name: string, how: number): boolean {
+  return (own && how >= 8) || lacking.test(name);
+}
+
+// src/vmscripts.rs BUILTINS: a name the context does not have reads the program's built-in of that name. A table, not globalThis[name]: reaching the
 // global object by a computed name installs every built-in (src/compile.rs dyn_global).
 let builtinTable: Map<string, unknown> | undefined;
 function builtins(): Map<string, unknown> {
@@ -44,10 +94,10 @@ const lacking = /^(?:console|Float16Array|SuppressedError|(?:Async)?DisposableSt
 // built-in (or `eval`: a read, not a direct eval) is the program's (Intl, Atomics, WebAssembly: when the program has them,
 // internal/globals.ts ecmaGlobals), else a ReferenceError. jsdom reads each global of a new window so:
 // vm.runInContext(globalName, window). undefined for any other code.
-// Where Node has a value and tsn does not, the answer is ERR_TSN_UNSUPPORTED, not a ReferenceError: the names in `lacking`,
-// and any name that the program's own global object does not have (runInThisContext: tsn puts a global there — URL, fetch,
-// Buffer, … — only when the program names it).
-export function simple(code: string): ((context: object, own: boolean) => unknown) | undefined {
+// Where Node has a value and tsn does not, the answer is ERR_TSN_UNSUPPORTED, not a ReferenceError (`free`): the names in
+// `lacking`, and any name that the program's own global object does not have (runInThisContext: tsn puts a global there —
+// URL, fetch, Buffer, … — only when the program names it).
+export function simple(code: string): Run | undefined {
   const m = identifier.exec(code);
   if (m === null) return undefined;
   const name = m[1];
@@ -60,7 +110,6 @@ export function simple(code: string): ((context: object, own: boolean) => unknow
     const b = builtins();
     if (b.has(name)) return b.get(name);
     for (const g of ecmaGlobals) if (g.name === name) return g.value;
-    if (own || lacking.test(name)) __tsn2_unsupported(`vm: the global ${name}, which this program does not have,`);
-    throw new ReferenceError(`${name} is not defined`);
+    return free(context, own, name, 8);
   };
 }
