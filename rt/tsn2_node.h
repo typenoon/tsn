@@ -835,6 +835,12 @@ TSN2_FN TsnV __tsn2_format(TsnV arr) {
 #ifdef TSN2_OSSL  // the program's link set has "ossl": it calls a __tsn2_ossl_ native (src/lir_opt.rs)
 #include "tsn2_ossl.h"
 #endif
+#ifdef TSN2_GPU  // the program's link set has "gpu": it calls a __tsn2_gpu_ native (src/lir_opt.rs)
+#include "tsn2_gpu.h"
+#endif
+#ifdef TSN2_WIN  // the program's link set has "win": it calls a __tsn2_win_ / __tsn2_text_ native (src/lir_opt.rs)
+#include "tsn2_win.h"
+#endif
 #ifdef TSN2_WASM  // the program's link set has "wasm": it calls a __tsn2_wasm_ native (src/lir_opt.rs)
 #include "tsn2_wasm.h"
 #endif

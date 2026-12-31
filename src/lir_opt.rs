@@ -3069,9 +3069,11 @@ pub fn prelude(opts: super::predict::Opts, c: String) -> String {
 ///   sqlite: node:sqlite (rt/tsn2_sqlite.h), over the SQLite in net/'s libtsn_net.a;
 ///   ossl: node:crypto's ciphers, keys and signatures (rt/tsn2_ossl.h, the system libcrypto through dlopen: nothing to link);
 ///   relegacy: RegExp.$1 and the other legacy statics (rt/tsn2_regex.h keeps the last match: nothing to link);
+///   gpu: tsn:gpu (rt/tsn2_gpu.h), over gpu/'s libtsn_gpu.a and wgpu-native;
+///   win: tsn:window and tsn:text (rt/tsn2_win.h), over win/'s libtsn_win.a (AppKit, CoreText);
 ///   wasm: WebAssembly (rt/tsn2_wasm.h) and the C of the program's modules (src/wasm.rs).
 const LINK_LIBS: &[(&str, &[&str])] =
-    &[("icu", &["icu"]), ("icuseg", &["icuseg"]), ("net", &["tls", "net"]), ("zlib", &["zlib", "brotli"]), ("http", &["hp"]), ("wasm", &["wasm"]), ("sqlite", &["sqlite"]), ("ossl", &["ossl"]), ("relegacy", &["relegacy"])];
+    &[("icu", &["icu"]), ("icuseg", &["icuseg"]), ("net", &["tls", "net"]), ("zlib", &["zlib", "brotli"]), ("http", &["hp"]), ("wasm", &["wasm"]), ("sqlite", &["sqlite"]), ("ossl", &["ossl"]), ("relegacy", &["relegacy"]), ("gpu", &["gpu"]), ("win", &["win", "text"])];
 pub fn link_set(c: &str) -> Vec<&'static str> {
     LINK_LIBS
         .iter()

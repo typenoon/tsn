@@ -140,7 +140,7 @@ pub fn link_sets_from_c(c: &str) -> Vec<String> {
     for line in c.lines() {
         if let Some(rest) = line.strip_prefix("// tsn2-link: ") {
             let lib = rest.trim();
-            if matches!(lib, "icu" | "icuseg" | "net" | "sqlite" | "http" | "zlib" | "ossl" | "wasm") && !out.iter().any(|x| x == lib) {
+            if matches!(lib, "icu" | "icuseg" | "net" | "sqlite" | "http" | "zlib" | "ossl" | "wasm" | "gpu" | "win") && !out.iter().any(|x| x == lib) {
                 out.push(lib.to_string());
             }
         }

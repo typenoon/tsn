@@ -236,7 +236,7 @@ fn version_key(home: &Path) -> String {
             stamp(&mut h, &p);
         }
     }
-    for f in ["tools/v2-rtpgo-cc.sh", "tools/v2-libs.sh", "tools/forge/build-rt.sh", "tools/forge/forge-cc.sh", "net/target/release/libtsn_net.a", "icu/target/release/libtsn_icu.a"] {
+    for f in ["tools/v2-rtpgo-cc.sh", "tools/v2-libs.sh", "tools/forge/build-rt.sh", "tools/forge/forge-cc.sh", "net/target/release/libtsn_net.a", "icu/target/release/libtsn_icu.a", "gpu/target/release/libtsn_gpu.a", "gpu/target/release/libwgpu_native.a", "win/target/release/libtsn_win.a"] {
         stamp(&mut h, &home.join(f));
     }
     h.hex()
