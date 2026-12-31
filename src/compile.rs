@@ -857,9 +857,10 @@ fn write_split(dir: &std::path::Path, units: &[emit_c::Unit], module_vars: &[hir
     let mut libs: Vec<&str> = files.iter().flat_map(|f| lir_opt::link_set(&f.text)).collect();
     libs.sort();
     libs.dedup();
+    let mut wasm_entries = Vec::new();
     if libs.contains(&"wasm") {
         let at = files.len() - 1;   // (main.c stays the last)
-        files.splice(at..at, wasm::modules(all)?.into_iter().map(|(name, text)| emit_c::split::File { name, text }));
+        files.splice(at..at, wasm::modules(all, &mut wasm_entries)?.into_iter().map(|(name, text)| emit_c::split::File { name, text }));
     }
     let pre: String = libs.iter().map(|l| format!("// tsn2-link: {l}\n#define TSN2_{} 1\n", l.to_ascii_uppercase())).collect();
     for f in &mut files {
@@ -880,12 +881,13 @@ fn write_split(dir: &std::path::Path, units: &[emit_c::Unit], module_vars: &[hir
     defs.push_str(if opts.check { " -DTSN2_VERIFY=1" } else { "" });
     let defs = defs.as_str();
     let mk = emit_c::split::makefile(&files, defs);
+    let wasm_json = format!("{{\"version\":1,\"modules\":[{}]}}\n", wasm_entries.join(","));
     let err = |p: &std::path::Path, e: std::io::Error| format!("cannot write {}: {e}", p.display());
     std::fs::create_dir_all(dir).map_err(|e| err(dir, e))?;
     let (mut written, mut bytes) = (0, 0);
     let order = emit_c::layout::order_file(units, inits, calls)?;
     let (pack1, pack2) = (emit_c::split::pack_ld(false), emit_c::split::pack_ld(true));
-    for (name, text) in files.iter().map(|f| (f.name.as_str(), &f.text)).chain([("Makefile", &mk), ("order.ld", &order), ("pack1.ld", &pack1), ("pack2.ld", &pack2), ("rt.defs", &format!("{defs}\n"))]) {
+    for (name, text) in files.iter().map(|f| (f.name.as_str(), &f.text)).chain([("Makefile", &mk), ("order.ld", &order), ("pack1.ld", &pack1), ("pack2.ld", &pack2), ("rt.defs", &format!("{defs}\n")), ("wasm.json", &wasm_json)]) {
         let p = dir.join(name);
         bytes += text.len();
         if std::fs::read(&p).ok().as_deref() != Some(text.as_bytes()) {

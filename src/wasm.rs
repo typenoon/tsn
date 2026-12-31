@@ -7,9 +7,9 @@
 //! A module using SIMD is registered as such (CompileError at run time: programs that ship a SIMD build ship another one);
 //! one using a proposal this translator does not have, with the reason.
 //! Only programs that call a `__tsn2_wasm_` native (link set "wasm", lir_opt.rs) pay for any of this.
-use super::nodelib;
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeSet;
+use super::{diag::json_str, nodelib};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use tsrs_ast::SourceFile;
 use tsrs_core::P;
@@ -22,7 +22,7 @@ pub fn append(c: String, files: &[P<SourceFile>]) -> Res<String> {
     if !c.contains("\n#define TSN2_WASM 1\n") {
         return Ok(c);
     }
-    let units: Vec<String> = modules(files)?.into_iter().map(|(_, t)| t.lines().filter(|l| !l.starts_with("#include")).collect::<Vec<_>>().join("\n")).collect();
+    let units: Vec<String> = collect_modules(files, 0, None)?.into_iter().map(|(_, t)| t.lines().filter(|l| !l.starts_with("#include")).collect::<Vec<_>>().join("\n")).collect();
     Ok(format!("{c}\n{}\n", units.join("\n")))
 }
 
@@ -32,22 +32,73 @@ pub(crate) fn external_modules() -> Vec<String> {
     std::env::var("TSN_V2_WASM").unwrap_or_default().split(':').filter(|p| !p.is_empty()).map(str::to_owned).collect()
 }
 
-/// The C of every wasm module in the program's sources and $TSN_V2_WASM: (file name, text).
-pub fn modules(files: &[P<SourceFile>]) -> Res<Vec<(String, String)>> {
-    let mut found: Vec<Vec<u8>> = Vec::new();
+type Units = Vec<(String, String)>;
+
+/// The C of every wasm module in a split build, plus one wasm.json entry per module.
+pub fn modules(files: &[P<SourceFile>], entries: &mut Vec<String>) -> Res<Units> {
+    let target = match std::env::var("TSN_V2_WASM_PART_BYTES") {
+        Ok(v) if !v.is_empty() => v.parse::<usize>().map_err(|_| "TSN_V2_WASM_PART_BYTES must be a nonnegative byte count".to_owned())?,
+        _ => DEFAULT_PART_BYTES,
+    };
+    collect_modules(files, target, Some(entries))
+}
+
+#[derive(Default)]
+struct Input {
+    bytes: Vec<u8>,
+    h2: u64,
+    sources: BTreeSet<(&'static str, String)>,
+}
+
+// The first hash names every symbol and file. Never silently overwrite a different module with the same name.
+fn collect_modules(files: &[P<SourceFile>], target: usize, mut entries: Option<&mut Vec<String>>) -> Res<Units> {
+    let mut inputs = BTreeMap::<u64, Input>::new();
+    let mut add = |bytes: Vec<u8>, kind: &'static str, path: &str| -> Res<()> {
+        let (h1, h2) = hash(&bytes);
+        let input = match inputs.entry(h1) {
+            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Input { bytes, h2, ..Input::default() }),
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                if slot.get().bytes != bytes {
+                    return Err(format!("different WebAssembly modules have the same generated name wasm{h1:016x}"));
+                }
+                slot.into_mut()
+            }
+        };
+        if entries.is_some() {
+            input.sources.insert((kind, path.to_owned()));
+        }
+        Ok(())
+    };
+    let mut found = Vec::new();
     for f in files.iter().filter(|f| !nodelib::is_lib_file(**f)) {
         constants(f.text(), &mut found);
+        for b in found.drain(..) {
+            add(b, "inline", f.file_name())?;
+        }
     }
     for p in external_modules() {
         let b = std::fs::read(&p).map_err(|e| format!("cannot read {p} (TSN_V2_WASM): {e}"))?;
         if Validator::new().validate_all(&b).is_err() {
             return Err(format!("{p} (TSN_V2_WASM) is not a valid WebAssembly module"));
         }
-        found.push(b);
+        add(b, "file", &p)?;
     }
-    let mut seen = FxHashSet::default();
-    let mut out: Vec<(String, String)> = found.iter().filter(|b| seen.insert(hash(b))).map(|b| module(b)).collect();
-    out.sort();
+    let mut out = Vec::new();
+    for (h1, input) in inputs {
+        let h2 = input.h2;
+        let (status, units) = emit_module(&input.bytes, (h1, h2), target);
+        if let Some(report) = &mut entries {
+            let sources = input.sources.iter().map(|(kind, path)| format!(r#"{{"kind":"{kind}","path":{}}}"#, json_str(path))).collect::<Vec<_>>().join(",");
+            let names = units.iter().map(|(name, _)| json_str(name)).collect::<Vec<_>>().join(",");
+            let (state, reason) = status.describe();
+            let reason = reason.map_or_else(|| "null".to_owned(), json_str);
+            report.push(format!(
+                r#"{{"id":"wasm{h1:016x}","hash":"{h1:016x}{h2:016x}","bytes":{},"sources":[{sources}],"files":[{names}],"status":"{state}","reason":{reason}}}"#,
+                input.bytes.len()
+            ));
+        }
+        out.extend(units);
+    }
     Ok(out)
 }
 
@@ -146,27 +197,64 @@ fn features() -> WasmFeatures {
     WasmFeatures::MUTABLE_GLOBAL | WasmFeatures::SATURATING_FLOAT_TO_INT | WasmFeatures::SIGN_EXTENSION | WasmFeatures::REFERENCE_TYPES | WasmFeatures::GC_TYPES | WasmFeatures::MULTI_VALUE | WasmFeatures::BULK_MEMORY | WasmFeatures::FLOATS | WasmFeatures::EXTENDED_CONST
 }
 
-/// The C file of one constant (bytes that only start like a module are registered as not valid: the answer of validate()).
-fn module(b: &[u8]) -> (String, String) {
-    let h = hash(b);
+enum Status {
+    Ok,
+    Simd,
+    Unsupported(String),
+    Invalid,
+}
+
+impl Status {
+    fn describe(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::Ok => ("ok", None),
+            Self::Simd => ("simd", Some("a WebAssembly module using SIMD")),
+            Self::Unsupported(reason) => ("unsupported", Some(reason)),
+            Self::Invalid => ("invalid", Some("invalid WebAssembly module")),
+        }
+    }
+}
+
+#[cfg(test)]
+fn module(b: &[u8], target: usize) -> Units {
+    emit_module(b, hash(b), target).1
+}
+
+/// The C files of one constant (bytes that only start like a module are registered as not valid: the answer of validate()).
+fn emit_module(b: &[u8], h: (u64, u64), target: usize) -> (Status, Units) {
     let valid = |f: WasmFeatures| Validator::new_with_features(f).validate_all(b).is_ok();
-    let (status, code) = if valid(features()) {
-        match translate(b, h.0) {
-            Ok(c) => ("0".to_string(), c),
-            Err(e) => (c_str(&e), String::new()),
+    let mut parts = Vec::new();
+    let (state, code) = if valid(features()) {
+        match translate(b, h.0, target) {
+            Ok((c, units)) => {
+                parts = units;
+                (Status::Ok, c)
+            }
+            Err(e) => (Status::Unsupported(e), String::new()),
         }
     } else if valid(features() | WasmFeatures::SIMD | WasmFeatures::RELAXED_SIMD) {
-        ("TSN2_WASM_SIMD".into(), String::new())
+        (Status::Simd, String::new())
     } else if Validator::new().validate_all(b).is_ok() {
-        (c_str("a WebAssembly module using a proposal past the 2.0 core"), String::new())
+        (Status::Unsupported("a WebAssembly module using a proposal past the 2.0 core".into()), String::new())
     } else {
-        ("TSN2_WASM_INVALID".into(), String::new())
+        (Status::Invalid, String::new())
+    };
+    let status = match &state {
+        Status::Ok => "0".into(),
+        Status::Simd => "TSN2_WASM_SIMD".into(),
+        Status::Unsupported(e) => c_str(e),
+        Status::Invalid => "TSN2_WASM_INVALID".into(),
     };
     let w = format!("wasm{:016x}", h.0);
-    let mut o = format!("// generated by tsn v2 (split: a WebAssembly module of {} bytes, src/wasm.rs)\n#include \"tsn2.h\"\n#include \"tsn2_node.h\"\n{code}", b.len());
+    let header = format!("// generated by tsn v2 (split: a WebAssembly module of {} bytes, src/wasm.rs)\n#include \"tsn2.h\"\n#include \"tsn2_node.h\"\n", b.len());
+    let mut o = format!("{header}{code}");
     let body = if code.is_empty() { String::new() } else { format!(", {w}_body") };
     let _ = write!(o, "static TsnWDef {w}_def = {{ 0x{:016x}ull, 0x{:016x}ull, {}, {status}, NULL{body} }};\n__attribute__((constructor)) static void {w}_reg(void) {{ {w}_def.next = tsn2_wasm_defs; tsn2_wasm_defs = &{w}_def; }}\n", h.0, h.1, b.len());
-    (format!("{w}.c"), o)
+    let mut files = vec![(format!("{w}.c"), o)];
+    for (i, body) in parts.into_iter().enumerate() {
+        files.push((format!("{w}_part{i}.c"), format!("{header}{body}")));
+    }
+    (state, files)
 }
 
 fn c_str(s: &str) -> String {
@@ -224,8 +312,8 @@ impl FTy {
     fn ptr(&self) -> String {
         format!("{} (*)(TsnWI *{})", self.ret(), self.p.iter().map(|t| format!(", {}", ctype(*t))).collect::<String>())
     }
-    fn proto(&self, name: &str, pre: &str) -> String {
-        format!("static {} {name}(TsnWI *I{})", self.ret(), self.p.iter().enumerate().map(|(k, t)| format!(", {} {pre}{k}", ctype(*t))).collect::<String>())
+    fn proto(&self, name: &str) -> String {
+        format!("{} {name}(TsnWI *I{})", self.ret(), self.p.iter().enumerate().map(|(k, t)| format!(", {} l{k}", ctype(*t))).collect::<String>())
     }
 }
 
@@ -246,10 +334,38 @@ fn e2s(e: wasmparser::Error) -> String {
     format!("a WebAssembly module ({e})")
 }
 
-fn translate(b: &[u8], h: u64) -> Res<String> {
+// Units end on a whole function. The target excludes declarations and the module
+// tables. Bound the number of translation units even for very small overrides.
+const DEFAULT_PART_BYTES: usize = 1_000_000;
+const MAX_PARTS: usize = 256;
+const HIDDEN: &str = "__attribute__((visibility(\"hidden\")))";
+
+// A separate part needs only the declarations used by call, memory.init and
+// table.init. Indirect calls go through the instance, not a C symbol.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum Dependency {
+    Call(u32),
+    Data(u32),
+    Elem(u32),
+}
+
+struct Segment {
+    decl: String,
+    size: String,
+    values: String,
+}
+
+#[derive(Default)]
+struct Part {
+    text: String,
+    deps: BTreeSet<Dependency>,
+}
+
+fn translate(b: &[u8], h: u64, target: usize) -> Res<(String, Vec<String>)> {
     let mut m = Mod { w: format!("wasm{h:016x}"), ..Default::default() };
     let w = m.w.clone();
-    let (mut imps, mut exps, mut tabs, mut globs, mut init, mut segs, mut mem, mut start) = (String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), "{ 0, 0 }".to_string(), -1i64);
+    let (mut imps, mut exps, mut tabs, mut globs, mut init, mut mem, mut start) = (String::new(), String::new(), String::new(), String::new(), String::new(), "{ 0, 0 }".to_string(), -1i64);
+    let (mut elements, mut data) = (Vec::new(), Vec::new());
     let (mut ni, mut ne, mut nt, mut ng, mut nelem, mut ndata) = (0, 0, 0, 0, 0, 0);
     let lim = |min: u64, max: Option<u64>| format!("{{ {min}u, {}u }}", max.unwrap_or(u32::MAX as u64).min(u32::MAX as u64));
     let name = |s: &str| if s.contains('\0') { Err("a WebAssembly module with a NUL character in a name".to_string()) } else { Ok(c_str(s)) };
@@ -372,7 +488,11 @@ fn translate(b: &[u8], h: u64) -> Res<String> {
                         }
                     }
                     let n = items.len();
-                    let _ = writeln!(segs, "static const uint32_t {w}_e{nelem}[] = {{ {} }};", if n == 0 { "0".into() } else { items.join(", ") });
+                    elements.push(Segment {
+                        decl: format!("const uint32_t {w}_e{nelem}[]"),
+                        size: format!("#define {w}_en{nelem} {n}"),
+                        values: format!(" {} ", if n == 0 { "0".into() } else { items.join(", ") }),
+                    });
                     match e.kind {
                         ElementKind::Active { table_index, offset_expr } => {
                             let x = const_expr(&m, offset_expr)?;
@@ -383,7 +503,6 @@ fn translate(b: &[u8], h: u64) -> Res<String> {
                         }
                         ElementKind::Passive => {}
                     }
-                    let _ = writeln!(segs, "#define {w}_en{nelem} {n}");
                     nelem += 1;
                 }
             }
@@ -391,11 +510,15 @@ fn translate(b: &[u8], h: u64) -> Res<String> {
                 for d in r {
                     let d = d.map_err(e2s)?;
                     let n = d.data.len();
-                    let _ = write!(segs, "static const uint8_t {w}_d{ndata}[] = {{");
+                    let mut values = String::new();
                     for x in d.data {
-                        let _ = write!(segs, "{x},");
+                        let _ = write!(values, "{x},");
                     }
-                    let _ = writeln!(segs, "{}}};\n#define {w}_dn{ndata} {n}", if n == 0 { "0" } else { "" });
+                    data.push(Segment {
+                        decl: format!("const uint8_t {w}_d{ndata}[]"),
+                        size: format!("#define {w}_dn{ndata} {n}"),
+                        values: if n == 0 { "0".into() } else { values },
+                    });
                     if let DataKind::Active { offset_expr, .. } = d.kind {
                         let x = const_expr(&m, offset_expr)?;
                         let _ = writeln!(init, "  tsn2_w_data(I, {ndata}, {w}_d{ndata}, {n}, {x});");
@@ -417,10 +540,45 @@ fn translate(b: &[u8], h: u64) -> Res<String> {
         let (p, r): (String, String) = (t.p.iter().collect(), t.r.iter().collect());
         let _ = writeln!(o, "static const TsnWFT {w}_t{k} = {{ \"{p}\", \"{r}\", 0x{:016x}ull, {w}_x{k} }};", hash(t.sig().as_bytes()).0);
     }
-    for (k, t) in m.funcs.iter().enumerate() {
-        let _ = writeln!(o, "{};", m.types[*t as usize].proto(&format!("{w}_f{k}"), "l"));
+    let bodies = std::mem::take(&mut m.bodies);
+    let mut parts = Vec::new();
+    let mut tail = Part::default();
+    let split_candidate = target != 0 && bodies.len() > 1;
+    // Keep at most the first batch undecided. If it is the entire module, all
+    // names remain static and the generated C is identical to single-unit mode.
+    let mut first = Vec::new();
+    if split_candidate {
+        let mut bytes = 0;
+        for (k, body) in bodies.iter().enumerate() {
+            if bytes >= target && parts.len() + 1 < MAX_PARTS {
+                for text in first.drain(..) {
+                    let _ = write!(tail.text, "{HIDDEN} {text}");
+                }
+                parts.push(std::mem::take(&mut tail));
+                bytes = 0;
+            }
+            if parts.is_empty() {
+                let mut text = String::new();
+                func(&mut text, &m, m.nimp + k, body, Some(&mut tail.deps))?;
+                bytes += text.len() + "static ".len();
+                first.push(text);
+            } else {
+                let start = tail.text.len();
+                let _ = write!(tail.text, "{HIDDEN} ");
+                func(&mut tail.text, &m, m.nimp + k, body, Some(&mut tail.deps))?;
+                bytes += tail.text.len() - start;
+            }
+        }
     }
-    o.push_str(&segs);
+    let split = !parts.is_empty();
+    let scope = if split { HIDDEN } else { "static" };
+    let proto = |k: usize| m.types[m.funcs[k] as usize].proto(&format!("{w}_f{k}"));
+    for k in 0..m.funcs.len() {
+        let _ = writeln!(o, "{scope} {};", proto(k));
+    }
+    for seg in elements.iter().chain(&data) {
+        let _ = writeln!(o, "{scope} {} = {{{}}};\n{}", seg.decl, seg.values, seg.size);
+    }
     for k in 0..m.nimp {
         let ti = m.funcs[k];
         let t = &m.types[ti as usize];
@@ -428,11 +586,38 @@ fn translate(b: &[u8], h: u64) -> Res<String> {
         let sets: String = t.p.iter().enumerate().map(|(k, c)| format!(" a[{k}].{c} = l{k};")).collect();
         let rest: String = (1..t.r.len()).map(|k| format!(" tsn2_w_mv[{k}] = r[{k}];")).collect();
         let ret = t.r.first().map(|c| format!(" return r[0].{c};")).unwrap_or_default();
-        let _ = writeln!(o, "{} {{ TsnWV a[{}], r[{}];{sets} tsn2_w_import(I, {k}, &{w}_t{ti}, a, r);{rest}{ret} }}", t.proto(&format!("{w}_f{k}"), "l"), n.max(1), t.r.len().max(1));
+        let _ = writeln!(o, "{scope} {} {{ TsnWV a[{}], r[{}];{sets} tsn2_w_import(I, {k}, &{w}_t{ti}, a, r);{rest}{ret} }}", proto(k), n.max(1), t.r.len().max(1));
     }
-    let bodies = std::mem::take(&mut m.bodies);
-    for (k, body) in bodies.into_iter().enumerate() {
-        func(&mut o, &m, m.nimp + k, body)?;
+    // The last batch shares the module owner. Keep its tables, imports, constant
+    // segments and constructor in one object, irrespective of how many parts.
+    if split {
+        o.push_str(&tail.text);
+    } else if split_candidate {
+        for text in first {
+            let _ = write!(o, "static {text}");
+        }
+    } else {
+        for (k, body) in bodies.iter().enumerate() {
+            o.push_str("static ");
+            func(&mut o, &m, m.nimp + k, body, None)?;
+        }
+    }
+    let mut units = Vec::with_capacity(parts.len());
+    for part in parts {
+        let mut unit = String::new();
+        for dep in part.deps {
+            let seg = match dep {
+                Dependency::Call(k) => {
+                    let _ = writeln!(unit, "{scope} {};", proto(k as usize));
+                    continue;
+                }
+                Dependency::Data(k) => &data[k as usize],
+                Dependency::Elem(k) => &elements[k as usize],
+            };
+            let _ = writeln!(unit, "extern {scope} {};\n{}", seg.decl, seg.size);
+        }
+        unit.push_str(&part.text);
+        units.push(unit);
     }
     let _ = writeln!(o, "static void {w}_init(TsnWI *I) {{\n{init}}}");
     let list = |o: &mut String, ty: &str, n: &str, body: &str| {
@@ -447,7 +632,7 @@ fn translate(b: &[u8], h: u64) -> Res<String> {
     let nf = m.funcs.len();
     let nm = m.mems;
     let _ = writeln!(o, "#define {w}_body {nf}, {}, {ni}, {ne}, {nt}, {ng}, {nm}, {nelem}, {ndata}, {start}, {mem}, {w}_fns, {w}_imps, {w}_exps, {w}_tabs, {w}_globs, {w}_init", m.nimp);
-    Ok(o)
+    Ok((o, units))
 }
 
 fn float32(bits: u32) -> String {
@@ -512,7 +697,7 @@ struct Frame {
 
 /// One function: the operand stack is C variables named by depth and type (`s3i`), so the value a block leaves is already
 /// where the code after it expects it; branches are gotos.
-struct F<'m> {
+struct F<'m, 'd> {
     m: &'m Mod<'m>,
     o: String,
     st: Vec<Ty>,
@@ -523,9 +708,10 @@ struct F<'m> {
     /// Some(n): unreachable code, n blocks deep in it
     dead: Option<usize>,
     mem: bool,
+    deps: Option<&'d mut BTreeSet<Dependency>>,
 }
 
-fn func(o: &mut String, m: &Mod, idx: usize, body: FunctionBody) -> Res<()> {
+fn func(o: &mut String, m: &Mod, idx: usize, body: &FunctionBody, deps: Option<&mut BTreeSet<Dependency>>) -> Res<()> {
     let t = &m.types[m.funcs[idx] as usize];
     let mut locals = t.p.clone();
     for l in body.get_locals_reader().map_err(e2s)? {
@@ -534,11 +720,11 @@ fn func(o: &mut String, m: &Mod, idx: usize, body: FunctionBody) -> Res<()> {
         locals.extend(std::iter::repeat_n(x, n as usize));
     }
     let top = Frame { k: FK::Func, label: 0, p: vec![], r: t.r.clone(), height: 0, used: false };
-    let mut f = F { m, o: String::new(), st: vec![], fr: vec![top], vars: BTreeSet::new(), locals, labels: 0, dead: None, mem: false };
+    let mut f = F { m, o: String::new(), st: vec![], fr: vec![top], vars: BTreeSet::new(), locals, labels: 0, dead: None, mem: false, deps };
     for op in body.get_operators_reader().map_err(e2s)? {
         f.op(op.map_err(e2s)?)?;
     }
-    let _ = writeln!(o, "{} {{", t.proto(&format!("{}_f{idx}", m.w), "l"));
+    let _ = writeln!(o, "{} {{", t.proto(&format!("{}_f{idx}", m.w)));
     let mut by: FxHashMap<Ty, Vec<String>> = FxHashMap::default();
     for (d, t) in &f.vars {
         by.entry(*t).or_default().push(format!("s{d}{t} = 0"));
@@ -559,7 +745,7 @@ fn func(o: &mut String, m: &Mod, idx: usize, body: FunctionBody) -> Res<()> {
     Ok(())
 }
 
-impl F<'_> {
+impl F<'_, '_> {
     fn var(&mut self, d: usize, t: Ty) -> String {
         self.vars.insert((d, t));
         format!("s{d}{t}")
@@ -728,6 +914,7 @@ impl F<'_> {
                 self.dead = Some(0);
             }
             O::Call { function_index } => {
+                if let Some(deps) = &mut self.deps { deps.insert(Dependency::Call(function_index)); }
                 let t = self.m.types[self.m.funcs[function_index as usize] as usize].clone();
                 let head = format!("{}_f{function_index}(I", self.m.w);
                 self.call(&t, &head)?;
@@ -800,12 +987,14 @@ impl F<'_> {
             O::MemoryCopy { .. } => self.bulk("tsn2_w_mem_copy(I->m")?,
             O::MemoryFill { .. } => self.bulk("tsn2_w_mem_fill(I->m")?,
             O::MemoryInit { data_index: k, .. } => {
+                if let Some(deps) = &mut self.deps { deps.insert(Dependency::Data(k)); }
                 let w = &self.m.w;
                 let h = format!("tsn2_w_mem_init(I->m, {w}_d{k}, I->ddrop[{k}] ? 0 : {w}_dn{k}");
                 self.bulk(&h)?;
             }
             O::DataDrop { data_index } => self.line(format_args!("I->ddrop[{data_index}] = 1;")),
             O::TableInit { elem_index: k, table } => {
+                if let Some(deps) = &mut self.deps { deps.insert(Dependency::Elem(k)); }
                 let w = &self.m.w;
                 let h = format!("tsn2_w_table_init(I, I->t[{table}], {w}_e{k}, I->edrop[{k}] ? 0 : {w}_en{k}");
                 self.bulk(&h)?;
@@ -924,5 +1113,43 @@ fn memarg(op: &Operator) -> Option<u64> {
     match op {
         I32Load { memarg } | I64Load { memarg } | F32Load { memarg } | F64Load { memarg } | I32Load8S { memarg } | I32Load8U { memarg } | I32Load16S { memarg } | I32Load16U { memarg } | I64Load8S { memarg } | I64Load8U { memarg } | I64Load16S { memarg } | I64Load16U { memarg } | I64Load32S { memarg } | I64Load32U { memarg } | I32Store { memarg } | I64Store { memarg } | F32Store { memarg } | F64Store { memarg } | I32Store8 { memarg } | I32Store16 { memarg } | I64Store8 { memarg } | I64Store16 { memarg } | I64Store32 { memarg } => Some(memarg.offset),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Two functions, the first calls the second. The memory starts with three bytes at offset zero.
+    const FORWARD: &[u8] = &[
+        0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,3,2,0,0, 5,3,1,0,1,
+        10,11,2,4,0,16,1,11,4,0,65,5,11, 11,9,1,0,65,0,11,3,1,2,3,
+    ];
+
+    #[test]
+    fn wasm_parts_have_one_owner_and_only_needed_declarations() {
+        let files = module(FORWARD, 1);
+        assert_eq!(files.len(), 2);
+        let root = &files[0].1;
+        assert!(root.contains("_d0[] = {1,2,3,}") && root.contains("_reg(void)"));
+        assert!(root.contains("_f0(TsnWI *I);") && root.contains("_f1(TsnWI *I);"));
+        for (_, code) in &files[1..] {
+            assert!(code.contains("visibility(\"hidden\")"));
+            assert!(!code.contains("_d0") && !code.contains("_reg(") && !code.contains("TsnWFT"));
+        }
+        assert!(files[1].1.contains("_f0(TsnWI *I) {"));
+        assert!(files[1].1.contains("_f1(TsnWI *I);"));
+        assert!(root.contains("_f1(TsnWI *I) {"));
+    }
+
+    #[test]
+    fn wasm_small_or_invalid_keeps_single_unit() {
+        let original = module(FORWARD, 0);
+        assert_eq!(original, module(FORWARD, 1_000_000));
+        assert_eq!(original.len(), 1);
+        assert!(original[0].1.contains("static uint32_t wasm"));
+        let invalid = module(&FORWARD[..FORWARD.len() - 1], 1);
+        assert_eq!(invalid.len(), 1);
+        assert!(invalid[0].1.contains("TSN2_WASM_INVALID"));
     }
 }

@@ -61,6 +61,28 @@ make -C build/units -j RT="$PWD/rt" LIBS="$(tools/v2-libs.sh build/units/main.c)
 
 Split builds link non-PIE by default on Linux x86-64 so that start-up performs no relocations. `TSN_V2_PIE=1` builds a PIE instead (`src/emit_c_split.rs`, `makefile`; [design-v2-ir.md](../design-v2-ir.md) §10.1).
 
+### Compiling WebAssembly modules in parallel
+
+When a program uses the WebAssembly runtime, tsn finds embedded byte constants and reads any files listed in `TSN_V2_WASM` (separated by `:`). Supply the same bytes at runtime. From the source tree, with a matching compiler on `PATH`, run
+
+```bash
+TSN_V2_WASM=physics.wasm TSN_V2_SPLIT=build/c TSN_OUT=build/main.c tsn build app.ts
+make -C build/c -j4 RT="$PWD/rt" CFLAGS="-O2 -ffp-contract=off" LIBS="$(bash tools/v2-libs.sh build/c/main.c)"
+```
+
+In split mode tsn groups whole Wasm functions in order. A group closes when its generated bodies reach `TSN_V2_WASM_PART_BYTES` (default `1000000`). This is a soft target. A single function may exceed it, declarations and tables add space, and each module has at most 256 C files. Small modules stay in one file. Set the variable to `0` for one C file per Wasm module. It has no effect on a single-file build.
+
+The split directory includes `wasm.json`. Read it after a successful build to identify every module and its C files. The top-level object has `version: 1` and a `modules` array, empty when there are no modules. Identical bytes share one entry even when loaded from several paths.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `hash`, `bytes` | Generated symbol prefix, the two 64-bit runtime hashes concatenated as 32 lowercase hex digits, and the original byte count. Use the hash for matching only. It provides no integrity guarantee. |
+| `sources` | Array of `{kind, path}` pairs. A `file` path is the argument supplied to `TSN_V2_WASM`. An `inline` path identifies a source file containing a byte constant. Paths can be absolute. |
+| `files` | C basenames relative to the split directory. The first file owns registration. Link every file once, including the registration object if you build a static archive. |
+| `status`, `reason` | `ok` has a null reason. `simd`, `unsupported` and `invalid` have a diagnostic string. An invalid inline candidate is recorded for runtime validation. Invalid external input fails the build. |
+
+The generated Makefile already includes these files. A custom build can use the lists directly. Keep each registration object in the final link even when there are no direct calls to it. An unchanged module can reuse its objects across host edits with the same flags and headers. Changing its bytes changes the names of all its parts. See the [split-output and Rapier tests](../../tools/wasm/README.md).
+
 ### Cross-compiling split C for Android arm64
 
 Generate fresh C and use the matching `rt/` headers. The C target selects ELF or Mach-O section names. The generated Makefile still has host defaults, so clear the host linker and post-processing flags. For a program with no extra native dependencies, set `ANDROID_NDK_BIN` to the NDK LLVM toolchain's absolute `bin` path and run from the tsn source tree.
