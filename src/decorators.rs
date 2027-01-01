@@ -214,23 +214,25 @@ pub fn lower(
         let targets = inputs.iter().filter_map(|f| emitter.get_source_file_by_path(f.path())).collect();
         (emitter, targets)
     };
-    let options = EmitOptions {
-        target_source_files: Some(targets),
-        emit_only: EmitOnly::EmitOnlyJs,
-        force_emit: true, // tsn's entry configs are noEmit. Only capture JS in memory.
-        write_file: Some(&capture),
-    };
-    let result = emitter.emit_with_map_data(&ctx, &options, false);
-    for d in result.diagnostics {
-        if d.category() == tsrs_diagnostics::Category::Error {
-            report.push(diag::Diag::typescript(d.code(), d.localize(), None, None));
-        }
-    }
     let fail = |reason: String| {
         let mut r = diag::Report::new();
         r.push(diag::Diag::plain("TSN2002", diag::Sev::Error, reason));
         r
     };
+    let options = EmitOptions {
+        target_source_files: Some(targets),
+        emit_only: EmitOnly::EmitOnlyJs,
+        force_emit: true, // tsn's entry configs are noEmit. Only capture JS in memory.
+        write_file: Some(&capture),
+        shape_text: false,
+    };
+    let result = emitter.emit_with_map_data(&ctx, &options, false)
+        .ok_or_else(|| fail("decorator emit cancelled".into()))?;
+    for d in result.diagnostics {
+        if d.category() == tsrs_diagnostics::Category::Error {
+            report.push(diag::Diag::typescript(d.code(), d.localize(), None, None));
+        }
+    }
     if report.errors() > 0 { return Err(report); }
     let emitted = emitted.into_inner().unwrap();
     if result.emit_skipped || inputs.iter().any(|f| !emitted.contains_key(f.file_name())) {

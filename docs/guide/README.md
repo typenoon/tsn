@@ -17,9 +17,9 @@ This guide covers building tsn, compiling and running programs, `tsconfig.json`,
 
 ### Requirements
 
-- **Rust.** `Cargo.toml` sets `edition = "2024"`.
+- **Rust 1.100 or later.** The tsrs crates require this version.
 - **gcc.** Both the tsn driver and `tools/v2-rtpgo-cc.sh` call `gcc`. The runtime ships with a profile (`rt/prof/`). Only the gcc release that wrote that profile can read it; any other release still builds the program, as one file without the profile (`tools/v2-rtpgo-cc.sh`, header comment).
-- **tsrs** front-end crates (fetched automatically by Cargo from `https://github.com/typenoon/tsrs.git`).
+- **tsrs** front-end crates (fetched automatically by Cargo from `https://github.com/oxc-project/tsrs.git`).
 - **Node.js** is only needed for the test suites, which compare each program's output with Node (`tools/v2-try.sh`). The tables in `bench/results/` were made with Node v24.22.2.
 - **Memory.** `cargo build --release` optimizes the whole compiler and front-end crates, which requires roughly 4+ GiB of available RAM.
 

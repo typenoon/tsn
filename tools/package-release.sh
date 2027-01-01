@@ -54,6 +54,14 @@ TSN_FORGE_PREBUILT="$PKG/forge-rt" bash "$ROOT/tools/forge/build-rt.sh" -DTSN2_C
 cp "$ROOT/icu/target/release/libtsn_icu.a" "$PKG/icu/target/release/"
 cp "$ROOT/net/target/release/libtsn_net.a" "$PKG/net/target/release/"
 cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/README.md" "$PKG/"
+# Ship the notice from the same checkout Cargo used for the embedded TypeScript libraries.
+host=$(rustc -vV | sed -n 's/^host: //p')
+(cd "$ROOT" && cargo metadata --format-version 1 --locked --offline --features forge --filter-platform "$host") |
+  python3 -c '
+import json, pathlib, shutil, sys
+core, = [pkg for pkg in json.load(sys.stdin)["packages"] if pkg["name"] == "tsrs_core"]
+shutil.copyfile(pathlib.Path(core["manifest_path"]).with_name("NOTICE"), sys.argv[1])
+' "$PKG/NOTICE-tsrs"
 # Node's type definitions, for `tsn run app.ts` in a fresh directory (no node_modules, no tsconfig.json): src/driver.rs adds
 # <tsn home>/types/node_modules/@types/node to the generated tsconfig when the program brings no @types/node of its own (its own
 # always wins). They are bundled here rather than vendored in git; skip with TSN_NO_BUNDLED_TYPES=1.

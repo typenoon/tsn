@@ -83,7 +83,7 @@ pub(super) fn imports_esm(c: &mut Checker, npm: &crate::npm::Modules, sym: P<Sym
     let Some(d) = alias_decl(sym) else { return false };
     let Some(spec) = nodelib::alias_module_spec(d) else { return false };
     let Some(file) = tsrs_ast::get_source_file_of_node(d) else { return false };
-    if let Some(target) = npm.module(file.file_name(), spec.text()) {
+    if let Some(target) = npm.module(file.file_name(), spec) {
         return matches!(target, Ok(crate::npm::Target::Esm(t)) if !t.is_declaration_file());
     }
     c.resolve_external_module_name_exported(spec, None).is_some_and(|m| {
@@ -142,13 +142,13 @@ impl Lower<'_> {
                 return Ok(Some(NodeBinding::Decl(d, None)));
             }
             if let Some(spec) = nodelib::alias_module_spec(d)
-                && let Some(b) = self.json_binding(n, d, spec.text())?
+                && let Some(b) = self.json_binding(n, d, spec)?
             {
                 return Ok(Some(b));
             }
             // a built-in module, or a module Node's resolution loads (npm packages, hir_npm.rs)
             if let Some(spec) = nodelib::alias_module_spec(d)
-                && let Some(m) = self.link_module(d, spec.text())
+                && let Some(m) = self.link_module(spec)
             {
                 let f = match m {
                     Ok(f) => f,

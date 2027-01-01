@@ -113,28 +113,19 @@ export function resolveEdges(files: GraphFile[], fs: Fs, nodeLib: string): Modul
     // The frontend includes only supported, unshadowed .cts require calls.
     const allowRequire = from.endsWith(".cts") ||
       (isJsName(from) && fileFormat(from, file) === "cjs");
-    const imports = new Map<string, Target>();
-    const requires = new Map<string, Target>();
-    const subpaths = new Map<string, Target>();
-
-    // Rust keys its runtime module table by importer, specifier and resolution mode.
-    // Sites can share an entry even when one has different import attributes.
+    // The resolver caches file lookups. Select the loader per site so that
+    // different attributes on the same path cannot overwrite one another.
     for (const site of sites) {
-      const targets = site.loader === "require" ? requires : site.probeSubpath ? subpaths : imports;
-      if (targets.has(site.text)) continue;
+      let runtime: Target | undefined;
       const output = local.get(site.text);
       if (output !== undefined) {
-        targets.set(site.text, npmTarget(from, site, output));
-        continue;
+        runtime = npmTarget(from, site, output);
+      } else {
+        const resolution = resolveSite(resolver, from, site, paths[site.target]);
+        if (resolution !== undefined) {
+          runtime = resolution.ok ? npmTarget(from, site, resolution.path) : unresolved;
+        }
       }
-      const resolution = resolveSite(resolver, from, site, paths[site.target]);
-      if (resolution === undefined) continue;
-      targets.set(site.text, resolution.ok ? npmTarget(from, site, resolution.path) : unresolved);
-    }
-
-    for (const site of sites) {
-      const targets = site.loader === "require" ? requires : site.probeSubpath ? subpaths : imports;
-      const runtime = targets.get(site.text);
       const builtin = builtinName(site.text);
       const source = edgeSource(
         site.loader === "require", allowRequire, runtime !== undefined, builtin !== undefined,

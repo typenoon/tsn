@@ -36,7 +36,7 @@ mod flow;
 mod ns;
 #[path = "hir_lib.rs"]
 mod lib;
-pub(crate) use lib::ambient_value_decl;
+use crate::nodelib::ambient_value_decl;
 #[path = "hir_pattern.rs"]
 pub mod pattern;
 #[path = "hir_types.rs"]
@@ -1199,7 +1199,7 @@ impl<'c> Lower<'c> {
             sym = self.aliased_symbol(sym);
         }
         let Some(d) = vars::value_decl(sym) else { return Ok(None) };
-        if lib::ambient_value_decl(d) {
+        if ambient_value_decl(d) {
             return Ok(None); // `declare const / var / let / function / class X`: no storage here, X is a global
         }
         let dfile = tsrs_ast::get_source_file_of_node(d).map(|f| f.file_name().to_string()).unwrap_or_default();
@@ -1321,7 +1321,7 @@ impl<'c> Lower<'c> {
             Kind::RegularExpressionLiteral => {
                 let t = n.text();
                 match t.rfind('/').filter(|&e| e > 0 && t.starts_with('/')) {
-                    Some(e) => EK::RegExp(t[1..e].to_string(), t[e + 1..].to_string()),
+                    Some(e) => EK::RegExp(crate::js_string::cook(&t[1..e]), t[e + 1..].to_string()),
                     None => return self.err(n, "this regular expression literal"),
                 }
             }
@@ -1512,8 +1512,7 @@ impl<'c> Lower<'c> {
         Ok(self.exc_at(n, e))
     }
 
-    /// The cooked value of a string / template literal. The front end keeps a lone surrogate escape (`\\uD800`) as its
-    /// 3-byte generalized UTF-8 form (CESU-8 / WTF-8), so the text is lossless; emit_c decodes it to UTF-16 code units.
+    /// Keep tsrs's cooked text, including escaped surrogates, until we need UTF-16.
     fn str_lit(&self, n: P<Node>) -> Res<String> {
         Ok(n.text().to_string())
     }

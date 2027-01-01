@@ -16,7 +16,7 @@
 
 Write expressive TypeScript — without paying the JavaScript VM runtime tax or rewriting your application in a systems language.
 
-`tsn` is a static subset of TypeScript and an ahead-of-time compiler written in Rust. Its front end is [tsrs](https://github.com/typenoon/tsrs) (our fork of [oxc-project/tsrs](https://github.com/oxc-project/tsrs), the Rust port of the TypeScript 7 checker); by default `tsn run` / `tsn build` compiles straight to native machine code in-process via the zero-LLVM [0xtlt/forge](https://github.com/0xtlt/forge) backend for sub-second to few-second builds, while `--release` lowers whole-program typed IR to portable C (`gcc`/`clang -O2`) for maximum runtime speed and smallest binaries.
+`tsn` is a static subset of TypeScript and an ahead-of-time compiler written in Rust. Its front end is [tsrs 7.1.2](https://github.com/oxc-project/tsrs/releases/tag/v7.1.2), the Rust port of the TypeScript 7.1 checker. By default `tsn run` / `tsn build` compiles straight to native machine code in-process via the zero-LLVM [0xtlt/forge](https://github.com/0xtlt/forge) backend for sub-second to few-second builds, while `--release` lowers whole-program typed IR to portable C (`gcc`/`clang -O2`) for maximum runtime speed and smallest binaries.
 
 ---
 
@@ -131,7 +131,7 @@ The installer fetches a prebuilt archive for **Linux (x86_64 / arm64)** or **mac
 <details>
 <summary>Build manually from source</summary>
 
-Prerequisites: Rust (`edition = "2024"`) and `gcc`. `Cargo.toml` pulls the `tsrs_*` front-end crates from `https://github.com/typenoon/tsrs.git` automatically.
+Building from source requires Rust 1.100 or later and `gcc`. `Cargo.toml` pulls the `tsrs_*` front-end crates from `https://github.com/oxc-project/tsrs.git` automatically.
 
 ```bash
 git clone https://github.com/typenoon/tsn && cd tsn

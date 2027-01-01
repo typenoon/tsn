@@ -80,7 +80,7 @@ impl Lower<'_> {
                     _ => (p.text(), no_subst_raw(self.file.text(), p), p.as_no_substitution_template_literal().template_flags()),
                 };
                 cooked.push(mk(if flags.intersects(tsrs_ast::TokenFlags::ContainsInvalidEscape) { EK::Undef } else { EK::Str(txt.to_string()) }));
-                raw.push(mk(EK::Str(rawt.replace("\r\n", "\n").replace('\r', "\n"))));
+                raw.push(mk(EK::Str(tsrs_core::stringutil::encode_js_string(rawt).replace("\r\n", "\n").replace('\r', "\n"))));
             }
             let id = template_site_id(self.file.file_name(), site);
             out.push(HStmt::Let(Var::Module(id), Some(prim(Prim::TemplateObject, vec![mk(EK::Array(cooked)), mk(EK::Array(raw))]))));
@@ -124,15 +124,18 @@ impl Lower<'_> {
                 let disc = self.expr(sw.expression)?;
                 let clauses = sw.case_block.as_case_block().clauses.nodes();
                 // one scope for all clauses: cells and hoisted functions first
-                let all: Vec<P<Node>> = clauses.iter().flat_map(|c| c.as_case_or_default_clause().statements.nodes().iter().copied()).collect();
+                let all: Vec<P<Node>> = clauses.iter().flat_map(|c| c.statements()).copied().collect();
                 let mut pre = Vec::new();
                 self.scope_prelude(&all, &mut pre)?;
                 let mut cases = Vec::new();
                 for &c in clauses {
-                    let cl = c.as_case_or_default_clause();
-                    let test = cl.expression().map(|e| self.expr(e)).transpose()?;
+                    let test = match c.kind() {
+                        Kind::CaseClause => Some(self.expr(c.as_case_clause().expression)?),
+                        Kind::DefaultClause => None,
+                        _ => return self.err(c, "invalid switch clause"),
+                    };
                     let mut body = Vec::new();
-                    for &s in cl.statements.nodes() {
+                    for &s in c.statements() {
                         if s.kind() != Kind::FunctionDeclaration {
                             self.stmt(s, &mut body)?;
                         }

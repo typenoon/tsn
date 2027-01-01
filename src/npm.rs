@@ -4,7 +4,7 @@
 //!   module) and to every specifier inside a JavaScript file; other imports of TypeScript files keep the checker's
 //!   resolution (they are the user's own modules).
 //! - `discover` finds the implementation files before the program is loaded (they are added as root files, allowJs);
-//!   `Modules` maps (importing file, specifier) to the loaded file for module_order and the HIR's linking by export name
+//!   `Modules` maps each import site or require request to the loaded file for module_order and the HIR's linking by export name
 //!   (hir_node.rs, the same mechanism as the built-in modules).
 use super::resolve::{self, Format, Kind as RKind};
 use rustc_hash::FxHashMap;
@@ -39,28 +39,31 @@ pub fn handles(from: &str, spec: &str) -> bool {
         && (is_js_name(from) || !resolve::is_path_spec(spec) || spec.ends_with(".json") || is_text_name(spec) || (is_js_name(spec) && dir_of(from).join(spec).is_file()))
 }
 
-fn has_type_attribute(node: P<Node>, want: &str) -> bool {
-    let a = match node.kind() {
-        Kind::ImportDeclaration => node.as_import_declaration().attributes(),
-        Kind::ExportDeclaration => node.as_export_declaration().attributes(),
+// Malformed attributes can have arbitrary expression values. Node::text() panics
+// on most such nodes, even when type checking is disabled.
+pub(crate) fn asset_attributes(decl: P<Node>) -> u32 {
+    let list = match decl.kind() {
+        Kind::ImportDeclaration => decl.as_import_declaration().attributes(),
+        Kind::ExportDeclaration => decl.as_export_declaration().attributes(),
         _ => None,
     };
-    a.is_some_and(|a| {
-        a.as_import_attributes().attributes().nodes().iter().any(|x| {
-            let at = x.as_import_attribute();
-            at.name.is_some_and(|n| n.text() == "type") && at.value.text() == want
-        })
-    })
-}
-
-/// `import … from "m" with { type: "json" }` (Node requires the attribute for a JSON module).
-pub fn has_json_attribute(import: P<Node>) -> bool {
-    has_type_attribute(import, "json")
-}
-
-/// `import … from "m" with { type: "text" }` (raw UTF-8 text asset import).
-pub fn has_text_attribute(import: P<Node>) -> bool {
-    has_type_attribute(import, "text")
+    let Some(list) = list else { return 0 };
+    let mut flags = 0;
+    for item in list.as_import_attributes().attributes().nodes() {
+        let attr = item.as_import_attribute();
+        if attr
+            .name
+            .is_some_and(|n| matches!(n.kind(), Kind::Identifier | Kind::StringLiteral) && n.text() == "type")
+            && attr.value.kind() == Kind::StringLiteral
+        {
+            flags |= match attr.value.text() {
+                "json" => 1,
+                "text" => 2,
+                _ => 0,
+            };
+        }
+    }
+    flags
 }
 
 /// `name` at `n` is bound by a declaration of this file (shadowing the CommonJS wrapper's binding)?
@@ -758,11 +761,18 @@ pub enum Dyn {
     Refused(String),
 }
 
-/// (importing file name, specifier) → what it loads (or Node's error), for every specifier `handles` covers in the
-/// program's files.
+/// Resolution can reuse a path, but the loader and checker target belong to the
+/// individual import or re-export. CommonJS requires still resolve by name.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Request {
+    Import(P<Node>),
+    Require(String),
+}
+
+/// Runtime targets and resolution failures for the program's module requests.
 #[derive(Default, Clone)]
 pub struct Modules {
-    map: FxHashMap<(String, String, RKind), Result<Target, resolve::Error>>,
+    map: FxHashMap<(String, Request), Result<Target, resolve::Error>>,
     /// Files whose static imports can differ from dynamic imports of the same specifier.
     pub ts_subpaths: rustc_hash::FxHashSet<String>,
     /// the program's JavaScript files that run as CommonJS
@@ -840,12 +850,14 @@ impl Modules {
             }
             for (spec, kind) in specs {
                 let text = spec.text();
-                let text_attr = kind == RKind::Import && spec.parent().is_some_and(has_text_attribute);
+                let attrs = spec.parent().map_or(0, asset_attributes);
+                let text_attr = kind == RKind::Import && attrs & 2 != 0;
                 if !handles(f.file_name(), text) && !text_attr {
                     continue;
                 }
                 let lookup = lookup_kind(probe, spec, kind);
-                let key = (f.file_name().to_string(), text.to_string(), lookup);
+                let request = if kind == RKind::Require { Request::Require(text.to_string()) } else { Request::Import(spec) };
+                let key = (f.file_name().to_string(), request);
                 if m.map.contains_key(&key) {
                     continue;
                 }
@@ -895,7 +907,7 @@ impl Modules {
                         match sf {
                             _ if text_attr && kind == RKind::Import => Ok(Target::Text(name)),
                             // (the checker may have loaded the JSON file too)
-                            _ if name.ends_with(".json") && kind == RKind::Import && !spec.parent().is_some_and(has_json_attribute) => {
+                            _ if name.ends_with(".json") && kind == RKind::Import && attrs & 1 == 0 => {
                                 Err(resolve::Error::new(format!("v2: module \"{text}\" is a JSON module imported without `with {{ type: \"json\" }}` (Node: ERR_IMPORT_ATTRIBUTE_MISSING)")))
                             }
                             _ if name.ends_with(".json") => Ok(Target::Json(name)),
@@ -923,7 +935,7 @@ impl Modules {
     /// one of those own a value would leave its global undefined at link time.
     pub fn assign_asset_owners(&mut self, emitted: &[P<SourceFile>]) {
         let files: rustc_hash::FxHashSet<&str> = emitted.iter().map(|f| f.file_name()).collect();
-        for ((from, _, _), target) in &self.map {
+        for ((from, _), target) in &self.map {
             let (owners, path) = match target {
                 Ok(Target::Json(path)) => (&mut self.json_owner, path),
                 Ok(Target::Text(path)) => (&mut self.text_owner, path),
@@ -939,18 +951,13 @@ impl Modules {
     }
 
     /// What `spec` imported from file `from` loads; None when Node's resolution does not decide it (see `handles`).
-    pub fn module(&self, from: &str, spec: &str) -> Option<Result<Target, String>> {
-        self.imported(from, spec, false)
-    }
-
-    pub fn imported(&self, from: &str, spec: &str, dynamic: bool) -> Option<Result<Target, String>> {
-        let kind = if !dynamic && self.ts_subpaths.contains(from) && resolve::is_package_subpath(spec) { RKind::TsImport } else { RKind::Import };
-        self.map.get(&(from.to_string(), spec.to_string(), kind)).cloned().map(|t| t.map_err(|e| e.0))
+    pub fn module(&self, from: &str, spec: P<Node>) -> Option<Result<Target, String>> {
+        self.map.get(&(from.to_string(), Request::Import(spec))).cloned().map(|t| t.map_err(|e| e.0))
     }
 
     /// What `require(spec)` in file `from` loads (None: not a specifier of the program's JavaScript, or a built-in module).
     pub fn required(&self, from: &str, spec: &str) -> Option<Result<Target, resolve::Error>> {
-        self.map.get(&(from.to_string(), spec.to_string(), RKind::Require)).cloned()
+        self.map.get(&(from.to_string(), Request::Require(spec.to_string()))).cloned()
     }
 
     pub fn is_cjs(&self, f: P<SourceFile>) -> bool {

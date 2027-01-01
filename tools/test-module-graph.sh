@@ -121,6 +121,15 @@ elif case == "v2_npm_05_json":
 elif case == "v2_npm_text_assets":
     has("main.ts", "import", "./custom.tpl", "text", "custom.tpl")
     has("reexport.ts", "export", "./prompt.txt", "text", "prompt.txt")
+elif case == "v2_npm_mixed_attributes":
+    assert [(f, k, h) for f, k, s, h, _ in project if s == "./data.json"] == [
+        ("main.ts", "import", "json"),
+        ("main.ts", "import", "text"),
+        ("main.ts", "import", "json"),
+        ("reverse.ts", "export", "text"),
+        ("reverse.ts", "export", "json"),
+    ], project
+    has("main.ts", "import", "./note.txt", "text", "note.txt")
 elif case == "cts-service":
     assert len(project) == 3, project
     has("main.cts", "require", "node:http", "builtin", "node/http.ts")
@@ -141,6 +150,21 @@ for project in tests/cases-multi/{mod_06_reexport_barrel,cjs_m01_nested_dep} \
     compare_graph "$project/main.ts"
 done
 compare_graph tests/v2/v2_npm_text_assets/tsconfig.json
+compare_graph tests/v2/v2_npm_mixed_attributes/tsconfig.v2.json
+# With checking disabled, parser recovery can leave a non-string value in an
+# attribute. Both graph consumers must reject the request without an ICE.
+bad="$work/bad-attribute"
+mkdir "$bad"
+echo '{}' >"$bad/data.json"
+echo 'import data from "./data.json" with { type: true }; console.log(data);' >"$bad/main.ts"
+rc=0
+TSN_NO_TYPECHECK=1 TSN_MODULE_GRAPH_DIR="$bad" "$stage0" check --format json "$bad/main.ts" >"$bad/report.json" || rc=$?
+test "$rc" = 1
+grep -q 'ERR_IMPORT_ATTRIBUTE_MISSING' "$bad/report.json"
+grep -q '"./data.json","unresolved",null' "$bad/rust.ndjson"
+"$node" "$cli" "$bad/snapshot.bin" "$TSN_LIB/node" >"$bad/node.ndjson"
+cmp "$bad/rust.ndjson" "$bad/node.ndjson"
+echo 'PASS invalid import attribute without type checking'
 for api in sys reporters inspector_promises trace_events; do
     compare_graph "tests/v2/v2_node_$api.ts"
 done

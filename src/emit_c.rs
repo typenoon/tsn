@@ -490,7 +490,7 @@ pub fn link(units: &[Unit], module_vars: &[DeclId], inits: &[DeclId], esm: bool,
         if used_e.contains(&u.id.0) {
             let ecold = if !inits.contains(&u.id) && super::heat::c_attr(u.id).contains("cold") { "__attribute__((cold)) " } else { "" };
             let _ = writeln!(o, "TSN2_UFN {ecold}TsnV {}(TsnFn2 *self, TsnV this_, int argc, const TsnV *argv);", ename(u.id));
-            let _ = writeln!(o, "static const char {}[] = {}; enum {{ ln_{:016x} = {} }};", nmname(u.id), c_str(&u.name), u.id.0, u.length);
+            let _ = writeln!(o, "static const char {}[] = {}; enum {{ ln_{:016x} = {} }};", nmname(u.id), c_js_str(&u.name), u.id.0, u.length);
             if let Some(p) = u.ctor_proto() {
                 let _ = writeln!(o, "TSN2_UFN {p}");
             }
@@ -1489,40 +1489,25 @@ fn intern_expr(s: &str) -> String {
     format!("tsn2_intern16((const uint16_t[]){{{list}}}, {})", units.len())
 }
 
-/// UTF-16 code units of a constant. The front end stores a lone surrogate as its 3-byte generalized UTF-8 form (WTF-8), so
-/// decode the bytes rather than `chars()`.
+/// UTF-16 code units of a cooked JavaScript string constant.
 pub fn utf16_units(s: &str) -> Vec<u16> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i] as u32;
-        let (cp, w) = if c < 0x80 {
-            (c, 1)
-        } else if c >> 5 == 0x6 && i + 1 < b.len() {
-            (((c & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F), 2)
-        } else if c >> 4 == 0xE && i + 2 < b.len() {
-            (((c & 0x0F) << 12) | ((b[i + 1] as u32 & 0x3F) << 6) | (b[i + 2] as u32 & 0x3F), 3)
-        } else if i + 3 < b.len() {
-            (((c & 0x07) << 18) | ((b[i + 1] as u32 & 0x3F) << 12) | ((b[i + 2] as u32 & 0x3F) << 6) | (b[i + 3] as u32 & 0x3F), 4)
-        } else {
-            (0xFFFD, 1)
-        };
-        if cp >= 0x10000 {
-            let v = cp - 0x10000;
-            out.push((0xD800 + (v >> 10)) as u16);
-            out.push((0xDC00 + (v & 0x3FF)) as u16);
-        } else {
-            out.push(cp as u16);
-        }
-        i += w;
-    }
+    let mut out = Vec::with_capacity(s.len());
+    out.extend(crate::js_string::units(s));
     out
 }
 
 fn c_str(s: &str) -> String {
+    quote_bytes(s.as_bytes())
+}
+
+// Runtime function names are read as WTF-8, including inferred property names.
+fn c_js_str(s: &str) -> String {
+    quote_bytes(&tsrs_core::stringutil::js_string_as_wtf8(s))
+}
+
+fn quote_bytes(bytes: &[u8]) -> String {
     let mut o = String::from("\"");
-    for b in s.bytes() {
+    for &b in bytes {
         match b {
             b'"' => o.push_str("\\\""),
             b'\\' => o.push_str("\\\\"),

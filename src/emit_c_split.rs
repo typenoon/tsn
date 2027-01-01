@@ -16,7 +16,7 @@
 //!   -DTSN2_RT_IMPL), compiled once.
 //! - A generated `Makefile` compiles changed units in parallel (`make -j`) and links `prog`; files are written only when
 //!   their text changed, so make's timestamps see only real changes.
-use super::{c_str, cmt, cty, ename, fname, gname, nmname, sname, Unit};
+use super::{c_js_str, cmt, cty, ename, fname, gname, nmname, sname, Unit};
 use super::super::hir::DeclId;
 use super::super::lir::LTy;
 use super::super::predict::Shape;
@@ -210,7 +210,7 @@ pub fn link_split(units: &[Unit], module_vars: &[DeclId], inits: &[DeclId], esm:
                         let _ = writeln!(o, "enum {{ ln_{v:016x} = {}, cap_{v:016x} = {} }};", u.length, if u.construct { u.inst_hint } else { 0 });
                         if own.contains(&v) {
                             let ct = u.ctor();
-                            let _ = writeln!(o, "const char {}[] = {}; const TsnCtor2 ct_{v:016x} = {ct};", nmname(u.id), c_str(&u.name));
+                            let _ = writeln!(o, "const char {}[] = {}; const TsnCtor2 ct_{v:016x} = {ct};", nmname(u.id), c_js_str(&u.name));
                         } else {
                             let _ = writeln!(o, "extern const char {}[]; extern const TsnCtor2 ct_{v:016x};", nmname(u.id));
                         }

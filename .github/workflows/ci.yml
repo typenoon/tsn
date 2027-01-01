@@ -125,6 +125,7 @@ jobs:
           export TSN_BOOTSTRAP_DIR="$PWD/target/checked-bootstrap"
           bash tools/fv/check_edge_policy.sh
           python3 -B compiler/ts/tests/resolve-diff.py --tsn "$STAGE0"
+          bash tools/test-typescript-71.sh "$STAGE0"
           bash tools/test-snapshot.sh
           bash tools/test-module-graph.sh
           TSN="$STAGE0" bash tools/test-standard-decorators.sh

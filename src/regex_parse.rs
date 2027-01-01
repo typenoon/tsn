@@ -642,8 +642,9 @@ pub fn parse(pattern: &str, flags: &str) -> Option<Regex> {
             _ => return None,
         }
     }
-    // a lone surrogate in a constant (the front end's WTF-8) is refused
-    let p: Vec<char> = std::str::from_utf8(pattern.as_bytes()).ok()?.chars().collect();
+    // A lone surrogate cannot be parsed as a Rust char. Use the runtime engine.
+    let bytes = tsrs_core::stringutil::js_string_as_wtf8(pattern);
+    let p: Vec<char> = std::str::from_utf8(&bytes).ok()?.chars().collect();
     let (ngroups, named) = count_groups(&p);
     if ngroups > 200 {
         return None;

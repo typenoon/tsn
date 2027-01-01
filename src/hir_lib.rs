@@ -33,21 +33,3 @@ impl<'c> Lower<'c> {
         Ok(Some(HExpr { k: EK::Get(Box::new(g), Key::Name(e.text().to_string())), ty: HTy::Other }))
     }
 }
-
-/// A declaration that only describes a value living elsewhere (`declare const X`, `declare function f()`, `declare class C`,
-/// members of `declare global`): reads of it are reads of the global object. `__tsn2_` natives (lib) are not globals.
-pub(crate) fn ambient_value_decl(d: P<Node>) -> bool {
-    use tsrs_ast::ModifierFlags;
-    let ambient = d.flags().intersects(tsrs_ast::NodeFlags::Ambient) || tsrs_ast::has_syntactic_modifier(d, ModifierFlags::Ambient);
-    if !ambient {
-        return false;
-    }
-    if d.name().is_some_and(|n| n.kind() == Kind::Identifier && n.text().starts_with("__tsn2_")) {
-        return false;
-    }
-    match d.kind() {
-        Kind::VariableDeclaration | Kind::ClassDeclaration | Kind::ModuleDeclaration | Kind::EnumDeclaration => true,
-        Kind::FunctionDeclaration => d.body().is_none(),
-        _ => false,
-    }
-}

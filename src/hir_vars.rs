@@ -37,7 +37,7 @@ pub(super) fn has_storage(d: P<Node>) -> bool {
     match d.kind() {
         Kind::EnumDeclaration | Kind::ModuleDeclaration => ns::ns_runs(d),
         Kind::FunctionDeclaration => d.body().is_some(),
-        _ => !lib::ambient_value_decl(d),
+        _ => !ambient_value_decl(d),
     }
 }
 

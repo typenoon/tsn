@@ -34,7 +34,8 @@ def build_reference(work, env):
     nodelib = work / "nodelib.rs"
     nodelib.write_text(builtins + "\n" + prefix_only + "\n" + function(nodelib_source, "builtin_name") + "\n")
     npm = work / "npm.rs"
-    npm.write_text("\n\n".join(function(npm_source, name) for name in (
+    require_prefix = re.search(r"^const REQUIRE_PREFIX: .*?;$", npm_source, re.M).group()
+    npm.write_text(require_prefix + "\n" + "\n\n".join(function(npm_source, name) for name in (
         "is_js_name", "is_ts_name", "is_text_name", "handles", "dir_of",
         "resolve_ts_relative", "script_kind_of", "dyn_not_found", "require_key",
     )) + "\n")

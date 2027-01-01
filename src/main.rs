@@ -31,6 +31,7 @@ pub mod heat;
 pub mod hints;
 pub mod hir;
 pub mod inline;
+mod js_string;
 pub mod lir;
 pub mod lir_big;
 pub mod lir_cat;
@@ -364,7 +365,8 @@ fn main_inner() {
         let compiler_host = new_cached_fs_compiler_host(&cwd, Arc::clone(fs), &bundled::lib_path(), None, None, None);
         let mut opts = ProgramOptions::new(P::new(config), compiler_host);
         opts.single_threaded = Tristate::True;
-        new_program(opts)
+        // The CLI uses a background context with no deadline or cancellation handle.
+        new_program(&Context::default(), opts).expect("background program load cannot be cancelled")
     };
     let mut roots = config.file_names().to_vec();
     let mut check_js = config.compiler_options().is_some_and(|o| o.check_js.is_true());

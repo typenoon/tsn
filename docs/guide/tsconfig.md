@@ -1,6 +1,15 @@
 # `tsconfig.json`
 
-tsn uses tsrs (the Rust port of the TypeScript 7 checker) to read `tsconfig.json`, resolve modules and type-check the program.
+tsn uses [tsrs 7.1.2](https://github.com/oxc-project/tsrs/releases/tag/v7.1.2) to read `tsconfig.json`, resolve modules and check types. It embeds the TypeScript 7.1.2 standard library declarations.
+
+## Upgrading to TypeScript 7.1
+
+- Packages with `typesVersions` can now select declarations for `>=7.1.2`. The checker also accepts `es2026` for `target` and `lib`. A library declaration does not guarantee that the native runtime implements that API.
+- An ambient module can specify import attributes. For example, `declare module "*.json" with { type: "text" } { const raw: string; export default raw; }` describes a text import without changing the type of a JSON import. A broad wildcard without attributes can override the inferred type of an attributed JSON file. The native loaders select text and JSON separately for each import or re-export, even when both refer to the same path.
+- A constraint inside a distributive conditional type can now produce TS2344. A parameter constrained to the original union can fail the bound for an individual member. Use a tuple check such as `[A] extends [B]` only when testing the whole union is appropriate.
+- The checker accepts `disableDynamicImportExtensionRewriting` as a boolean. The option concerns TypeScript's JavaScript emit. Native dynamic imports still need a resolvable target. tsn does not run external content mapper plugins.
+
+See the [TypeScript 7.1 release notes](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/) for the language changes.
 
 ## What the project argument can be
 

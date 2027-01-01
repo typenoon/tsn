@@ -20,14 +20,15 @@ pub struct ExportCache {
 }
 
 impl Lower<'_> {
-    /// The implementation module of `spec` imported in the file of `at` (a built-in module, or a module Node's resolution
+    /// The implementation module of a module specifier (a built-in module, or a module Node's resolution
     /// loads); None when the checker's resolution decides (the user's own TypeScript modules). Err: Node's error.
-    pub(super) fn link_module(&self, at: P<Node>, spec: &str) -> Option<Result<P<SourceFile>, String>> {
+    pub(super) fn link_module(&self, site: P<Node>) -> Option<Result<P<SourceFile>, String>> {
+        let spec = site.text();
         if let Some(m) = self.node.module(spec) {
             return Some(m);
         }
-        let from = tsrs_ast::get_source_file_of_node(at)?;
-        match self.npm.module(from.file_name(), spec)? {
+        let from = tsrs_ast::get_source_file_of_node(site)?;
+        match self.npm.module(from.file_name(), site)? {
             Ok(t) => Some(t.source().ok_or_else(|| format!("v2: an import of the non-source module \"{spec}\" not supported yet"))),
             Err(e) => Some(Err(e)),
         }
@@ -44,7 +45,7 @@ impl Lower<'_> {
             return false;
         }
         let Some(d) = node::alias_decl(sym) else { return false };
-        nodelib::alias_module_spec(d).is_some_and(|spec| self.link_module(d, spec.text()).is_some())
+        nodelib::alias_module_spec(d).is_some_and(|spec| self.link_module(spec).is_some())
     }
 
     /// Export `name` of implementation module `f` (built-in: the checker's view of the lib TypeScript module;
@@ -126,6 +127,9 @@ impl Lower<'_> {
                                 let local = e.property_name().or(e.name()).map(|x| x.text().to_string()).unwrap_or_default();
                                 return match spec {
                                     Some(m) => {
+                                        if let Some(binding) = self.json_binding(n, e, m)? {
+                                            return Ok(Some(binding));
+                                        }
                                         let t = self.js_target(n, f, m)?;
                                         self.export_in(n, t, &local)
                                     }
@@ -290,7 +294,7 @@ impl Lower<'_> {
                 continue;
             }
             let Some(spec) = st.as_export_declaration().module_specifier() else { continue };
-            let target = match self.link_module(spec, spec.text()) {
+            let target = match self.link_module(spec) {
                 Some(Ok(t)) => Some(t),
                 Some(Err(_)) => None,
                 None => self.c.resolve_external_module_name_exported(spec, None).and_then(|sym| {
@@ -304,7 +308,7 @@ impl Lower<'_> {
 
     /// The module specifier `m` of JavaScript file `f` names.
     fn js_target(&mut self, n: P<Node>, f: P<SourceFile>, m: P<Node>) -> Res<P<SourceFile>> {
-        match self.link_module(m, m.text()) {
+        match self.link_module(m) {
             Some(Ok(t)) => Ok(t),
             Some(Err(e)) => self.err(n, &format!("module \"{}\" imported by {} ({e})", m.text(), f.file_name())),
             None => self.err(n, &format!("module \"{}\" imported by {}", m.text(), f.file_name())),
@@ -331,12 +335,8 @@ impl Lower<'_> {
                     let Some(clause) = id.import_clause() else { continue };
                     let m = id.module_specifier();
                     if clause.name().is_some_and(|x| x.text() == local) {
-                        // (the default import of a JSON module, re-exported: cli-boxes' `export default cliBoxes` — the
-                        // file's object, made by this module's init, hir_cjs.rs json_imports)
-                        match self.npm.module(f.file_name(), m.text()) {
-                            Some(Ok(npm::Target::Json(p))) => return Ok(Some(NodeBinding::Var(cjs::json_id(&p)))),
-                            Some(Ok(npm::Target::Text(p))) => return Ok(Some(NodeBinding::Var(cjs::text_id(&p)))),
-                            _ => {}
+                        if let Some(binding) = self.json_binding(n, clause, m)? {
+                            return Ok(Some(binding));
                         }
                         let t = self.js_target(n, f, m)?;
                         return self.imported(n, t, "default", m);
@@ -351,6 +351,9 @@ impl Lower<'_> {
                     for &e in nb.elements() {
                         if e.name().is_some_and(|x| x.text() == local) {
                             let imported = e.property_name().or(e.name()).map(|x| x.text().to_string()).unwrap_or_default();
+                            if let Some(binding) = self.json_binding(n, e, m)? {
+                                return Ok(Some(binding));
+                            }
                             let t = self.js_target(n, f, m)?;
                             return self.imported(n, t, &imported, m);
                         }

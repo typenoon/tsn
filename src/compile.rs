@@ -136,7 +136,7 @@ pub(crate) fn import_target(c: &mut Checker, lib: &nodelib::Lib, npm: &npm::Modu
     if dynamic && text.starts_with("node:") {
         return Ok(None);
     }
-    if let Some(m) = npm.imported(f.file_name(), text, dynamic) {
+    if let Some(m) = npm.module(f.file_name(), spec) {
         return m.map(|t| Some(ImportTarget::Npm(t))).map_err(runtime_error);
     }
     let prefix = || if dynamic { String::new() } else { format!("{}: ", f.file_name()) };

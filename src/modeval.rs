@@ -594,6 +594,8 @@ fn unary(op: UnOp, v: &SVal) -> Option<SVal> {
 fn strict_eq(a: &SVal, b: &SVal) -> bool {
     match (a, b) {
         (SVal::Num(x), SVal::Num(y)) => x == y,
+        // Concatenation can join two individually escaped surrogate halves.
+        (SVal::Str(x), SVal::Str(y)) => x == y || crate::js_string::units(x).eq(crate::js_string::units(y)),
         _ => a == b,
     }
 }
@@ -646,8 +648,6 @@ fn binary(op: BinOp, a: &SVal, b: &SVal) -> Option<SVal> {
     }
     Some(match (op, a, b) {
         (BinOp::Add, SVal::Str(x), SVal::Str(y)) => SVal::Str(format!("{x}{y}")),
-        // (a lone surrogate is stored as its 3-byte WTF-8 form: the same UTF-16 string can have two byte forms)
-        (BinOp::StrictEq | BinOp::StrictNe, SVal::Str(x), _) | (BinOp::StrictEq | BinOp::StrictNe, _, SVal::Str(x)) if x.as_bytes().contains(&0xED) => return None,
         (BinOp::StrictEq, a, b) => SVal::Bool(strict_eq(a, b)),
         (BinOp::StrictNe, a, b) => SVal::Bool(!strict_eq(a, b)),
         _ => return None,

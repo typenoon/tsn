@@ -105,7 +105,7 @@ Built from Rust crates declared in `net/Cargo.toml`:
 
 ### 3.1 Compiler (`Cargo.toml`)
 
-- **`tsrs` (`tsrs_core`, `tsrs_ast`, `tsrs_vfs`, `tsrs_tsoptions`, `tsrs_compiler`, `tsrs_checker`, `tsrs_diagnostics`, `tsrs_parser`)**: **MIT** / **Apache-2.0** (Rust port of the TypeScript checker).
+- **`tsrs` (`tsrs_core`, `tsrs_ast`, `tsrs_vfs`, `tsrs_tsoptions`, `tsrs_compiler`, `tsrs_checker`, `tsrs_diagnostics`, `tsrs_parser`)**: **Apache-2.0**. Copyright 2026 Max Schwenk and the tsrs contributors. Based on TypeScript, copyright Microsoft Corporation. The compiler embeds the standard library declarations. See the [upstream notices](https://github.com/oxc-project/tsrs/blob/v7.1.2/NOTICE), included as `NOTICE-tsrs` in prebuilt packages.
 - **`rustc-hash`, `rayon`**: **Apache-2.0 OR MIT**.
 - **`miniz_oxide`**: **MIT OR Zlib OR Apache-2.0**.
 - **`wasmparser`**: **Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT**.

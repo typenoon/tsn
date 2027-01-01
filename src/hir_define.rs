@@ -37,7 +37,7 @@ impl Lower<'_> {
         Ok(kv.iter().rev().find(|(k, _)| k == n.text()).map(|(_, v)| match v {
             J::Bool(b) => EK::Bool(*b),
             J::Num(x) => EK::Num(*x),
-            J::Str(s) => EK::Str(s.clone()),
+            J::Str(s) => EK::Str(crate::js_string::cook(s)),
             _ => EK::Null,
         }))
     }

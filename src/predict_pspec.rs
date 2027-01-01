@@ -642,7 +642,7 @@ pub(super) fn wrap_adds(f: &mir::Func, reps: &mut [Rep], insts: &mut BTreeMap<Va
 pub(crate) fn unit_const(f: &mir::Func, x: ValId) -> Option<u16> {
     f.blocks.iter().flat_map(|b| b.insts.iter()).find(|i| i.dst == x).and_then(|i| match &i.op {
         Op::Const(mir::Const::Str(s)) => {
-            let mut u = s.encode_utf16();
+            let mut u = crate::js_string::units(s);
             match (u.next(), u.next()) {
                 (Some(c), None) => Some(c),
                 _ => None,
@@ -665,7 +665,7 @@ pub(super) fn str_elem_eqs(f: &mir::Func, insts: &mut BTreeMap<ValId, IPred>) {
         .blocks
         .iter()
         .flat_map(|b| b.insts.iter())
-        .filter(|i| matches!(&i.op, Op::Const(mir::Const::Str(s)) if s.encode_utf16().count() == 1))
+        .filter(|i| matches!(&i.op, Op::Const(mir::Const::Str(s)) if crate::js_string::units(s).take(2).count() == 1))
         .map(|i| i.dst)
         .collect();
     let lits: FxHashSet<ValId> = f

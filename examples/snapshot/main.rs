@@ -69,8 +69,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         new_cached_fs_compiler_host(&host.cwd, host.fs, &bundled::lib_path(), None, None, None);
     let mut options = ProgramOptions::new(P::new(config.ok_or("missing config")?), compiler_host);
     options.single_threaded = Tristate::True;
-    let program = new_program(options);
-    let mut checker = program.get_type_checker(&tsrs_compiler::Context::default());
+    let ctx = tsrs_compiler::Context::default();
+    let program = new_program(&ctx, options).map_err(|e| e.to_string())?;
+    let mut checker = program.get_type_checker(&ctx);
     let snapshot = bridge::collect(program, &mut checker)?;
     fs::write(&args[2], snapshot.encode()?)?;
     if args.len() == 4 {

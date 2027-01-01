@@ -12,17 +12,26 @@ const NONE: u32 = u32::MAX;
 const MAGIC: u32 = u32::from_le_bytes(*b"TSNS");
 const VERSION: u32 = 1;
 
-// The numeric kind domain is part of the v1 wire contract.
+// TSNS v1 predates the removal of ImmediateKeyword (139) in tsrs 7.1.
+// Leave its slot unused so readers can consume old and new snapshots alike.
+const fn wire_kind(kind: Kind) -> u32 {
+    let n = kind as u32;
+    n + (n >= Kind::InferKeyword as u32) as u32
+}
+
 const _: () = {
-    assert!(Kind::StringLiteral as u32 == 10);
-    assert!(Kind::NoSubstitutionTemplateLiteral as u32 == 14);
-    assert!(Kind::Identifier as u32 == 79);
-    assert!(Kind::ExportKeyword as u32 == 94);
-    assert!(Kind::ImportDeclaration as u32 == 274);
-    assert!(Kind::ExportAssignment as u32 == 279);
-    assert!(Kind::ExportDeclaration as u32 == 280);
-    assert!(Kind::SourceFile as u32 == 308);
-    assert!(Kind::Count as u32 == 352);
+    assert!(wire_kind(Kind::StringLiteral) == 10);
+    assert!(wire_kind(Kind::NoSubstitutionTemplateLiteral) == 14);
+    assert!(wire_kind(Kind::Identifier) == 79);
+    assert!(wire_kind(Kind::ExportKeyword) == 94);
+    assert!(wire_kind(Kind::GetKeyword) == 138);
+    assert!(wire_kind(Kind::InferKeyword) == 140);
+    assert!(wire_kind(Kind::MetaProperty) == 238);
+    assert!(wire_kind(Kind::ImportDeclaration) == 274);
+    assert!(wire_kind(Kind::ExportAssignment) == 279);
+    assert!(wire_kind(Kind::ExportDeclaration) == 280);
+    assert!(wire_kind(Kind::SourceFile) == 308);
+    assert!(wire_kind(Kind::Count) == 352);
 };
 
 // Reserve the all-ones sentinel even on 64-bit hosts.
@@ -129,35 +138,8 @@ impl Snapshot {
     }
 }
 
-// Malformed attributes can have arbitrary expression values. Node::text() panics
-// on most such nodes, and the snapshot must still include their diagnostics.
-pub(crate) fn attributes(decl: P<Node>) -> u32 {
-    let list = match decl.kind() {
-        Kind::ImportDeclaration => decl.as_import_declaration().attributes(),
-        Kind::ExportDeclaration => decl.as_export_declaration().attributes(),
-        _ => None,
-    };
-    let Some(list) = list else { return 0 };
-    let mut flags = 0;
-    for item in list.as_import_attributes().attributes().nodes() {
-        let attr = item.as_import_attribute();
-        if attr
-            .name
-            .is_some_and(|n| matches!(n.kind(), Kind::Identifier | Kind::StringLiteral) && n.text() == "type")
-            && attr.value.kind() == Kind::StringLiteral
-        {
-            flags |= match attr.value.text() {
-                "json" => 1,
-                "text" => 2,
-                _ => 0,
-            };
-        }
-    }
-    flags
-}
-
 pub(crate) fn site_flags(spec: P<Node>, kind: u32, probe: bool) -> u32 {
-    let attrs = spec.parent().map_or(0, attributes);
+    let attrs = spec.parent().map_or(0, npm::asset_attributes);
     if probe && kind < 2 && resolve::is_package_subpath(spec.text()) { attrs | 4 } else { attrs }
 }
 
@@ -280,7 +262,7 @@ pub fn collect(program: &'static Program, checker: &mut Checker) -> Result<Snaps
             }
             out.nodes.push([
                 file,
-                n.kind() as u32,
+                wire_kind(n.kind()),
                 n.loc().source_pos().unwrap_or(NONE),
                 n.loc().source_end().unwrap_or(NONE),
                 first,

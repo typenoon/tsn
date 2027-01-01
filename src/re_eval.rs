@@ -790,6 +790,9 @@ impl<'a> Ev<'a> {
         match op {
             Op::Const(c) => match c {
                 Const::Num(n) => V::Num(*n),
+                // This optional predictor operates on ordinary Rust strings.
+                // Leave cooked escape sequences to the runtime matcher.
+                Const::Str(x) if tsrs_core::stringutil::js_string_wire_len(x) != x.len() => V::Unk,
                 Const::Str(x) => s(x),
                 Const::Bool(b) => V::Bool(*b),
                 Const::Undef => V::Undef,

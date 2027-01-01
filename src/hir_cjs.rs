@@ -51,9 +51,9 @@ fn json_lit(v: &crate::resolve::json::Value) -> HExpr {
         J::Null => EK::Null,
         J::Bool(b) => EK::Bool(*b),
         J::Num(x) => EK::Num(*x),
-        J::Str(s) => EK::Str(s.clone()),
+        J::Str(s) => EK::Str(crate::js_string::cook(s)),
         J::Arr(xs) => EK::Array(xs.iter().map(json_lit).collect()),
-        J::Obj(kv) => EK::Object(kv.iter().map(|(k, x)| (Key::Name(k.clone()), json_lit(x))).collect()),
+        J::Obj(kv) => EK::Object(kv.iter().map(|(k, x)| (Key::Name(crate::js_string::cook(k)), json_lit(x))).collect()),
     })
 }
 
@@ -369,7 +369,7 @@ impl Lower<'_> {
             return self.err(n, &format!("the text module \"{spec}\" ({p}), which cannot be read as UTF-8"));
         };
         let var = Var::Module(text_id(p));
-        Ok(HStmt::If(e(EK::Bin(BinOp::StrictEq, Box::new(e(EK::Read(var))), Box::new(e(EK::Undef)))), vec![HStmt::Expr(e(EK::Assign(Place::Var(var), None, Box::new(e(EK::Str(s))))))], vec![]))
+        Ok(HStmt::If(e(EK::Bin(BinOp::StrictEq, Box::new(e(EK::Read(var))), Box::new(e(EK::Undef)))), vec![HStmt::Expr(e(EK::Assign(Place::Var(var), None, Box::new(e(EK::Str(crate::js_string::cook(&s)))))))], vec![]))
     }
 
     /// JSON and raw text asset imports of this module (`import v from "./x.json" with { type: "json" }`,
@@ -385,7 +385,7 @@ impl Lower<'_> {
                 },
                 _ => continue,
             };
-            match self.npm.module(self.file.file_name(), m.text()) {
+            match self.npm.module(self.file.file_name(), m) {
                 Some(Ok(npm::Target::Json(p))) => out.push(self.json_fill(m, m.text(), &p)?),
                 Some(Ok(npm::Target::Text(p))) => out.push(self.text_fill(m, m.text(), &p)?),
                 _ => {}
@@ -396,9 +396,10 @@ impl Lower<'_> {
 
     /// An import binding declared by `d` of a JSON or raw text module: the default import is the file's value (a module
     /// variable); JSON and text modules have only a default export. None: `spec` is neither.
-    pub(super) fn json_binding(&self, n: P<Node>, d: P<Node>, spec: &str) -> Res<Option<NodeBinding>> {
+    pub(super) fn json_binding(&self, n: P<Node>, d: P<Node>, site: P<Node>) -> Res<Option<NodeBinding>> {
         let Some(from) = tsrs_ast::get_source_file_of_node(d) else { return Ok(None) };
-        match self.npm.module(from.file_name(), spec) {
+        let spec = site.text();
+        match self.npm.module(from.file_name(), site) {
             Some(Ok(npm::Target::Json(p))) => match d.kind() {
                 Kind::ImportClause => Ok(Some(NodeBinding::Var(json_id(&p)))),
                 Kind::ImportSpecifier | Kind::ExportSpecifier if d.property_name().or(d.name()).is_some_and(|x| x.text() == "default") => Ok(Some(NodeBinding::Var(json_id(&p)))),

@@ -10,6 +10,24 @@ use rustc_hash::FxHashMap;
 use tsrs_ast::{Kind, Node, SourceFile};
 use tsrs_core::P;
 
+/// A declaration that only describes a value living elsewhere (`declare const X`, `declare function f()`, `declare class C`,
+/// members of `declare global`): reads of it are reads of the global object. `__tsn2_` natives (lib) are not globals.
+pub(crate) fn ambient_value_decl(d: P<Node>) -> bool {
+    use tsrs_ast::ModifierFlags;
+    let ambient = d.flags().intersects(tsrs_ast::NodeFlags::Ambient) || tsrs_ast::has_syntactic_modifier(d, ModifierFlags::Ambient);
+    if !ambient {
+        return false;
+    }
+    if d.name().is_some_and(|n| n.kind() == Kind::Identifier && n.text().starts_with("__tsn2_")) {
+        return false;
+    }
+    match d.kind() {
+        Kind::VariableDeclaration | Kind::ClassDeclaration | Kind::ModuleDeclaration | Kind::EnumDeclaration => true,
+        Kind::FunctionDeclaration => d.body().is_none(),
+        _ => false,
+    }
+}
+
 // Generated from node:module by tools/node-compat/registry.mjs. Keep
 // recognition separate from linking the requested implementation.
 pub const BUILTINS: &[&str] = &[
@@ -598,7 +616,7 @@ fn mentions_in(sf: P<SourceFile>, name: &str, global: bool) -> bool {
     let member_name = |n: P<Node>| {
         n.parent().is_some_and(|p| match p.kind() {
             Kind::PropertyAccessExpression => strict && p.as_property_access_expression().name == n,
-            _ if global && p.name() == Some(n) && crate::hir::ambient_value_decl(p) => true,
+            _ if global && p.name() == Some(n) && ambient_value_decl(p) => true,
             Kind::PropertyAssignment | Kind::PropertySignature | Kind::PropertyDeclaration | Kind::MethodDeclaration | Kind::MethodSignature | Kind::GetAccessor | Kind::SetAccessor => {
                 global && p.name() == Some(n)
             }
@@ -849,13 +867,13 @@ pub fn global_roots(c: &mut tsrs_checker::Checker, lib: &Lib, order: &[P<SourceF
 fn global_reference(c: &mut tsrs_checker::Checker, n: P<Node>) -> bool {
     let sym = match n.parent() {
         Some(p) if p.kind() == Kind::ShorthandPropertyAssignment && p.name() == Some(n) => c.get_shorthand_assignment_value_symbol(Some(p)),
-        Some(p) if p.name() == Some(n) && crate::hir::ambient_value_decl(p) => return false,
+        Some(p) if p.name() == Some(n) && ambient_value_decl(p) => return false,
         _ => c.get_symbol_at_location_exported(n),
     };
     // A name with no symbol may be a read through `(globalThis as any).process`.
     sym.is_none_or(|sym| {
         sym.declarations().iter().any(|&d| {
-            tsrs_ast::get_source_file_of_node(d).is_some_and(|f| f.is_declaration_file()) || crate::hir::ambient_value_decl(d)
+            tsrs_ast::get_source_file_of_node(d).is_some_and(|f| f.is_declaration_file()) || ambient_value_decl(d)
         })
     })
 }

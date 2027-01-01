@@ -30,7 +30,7 @@ fn e(k: EK) -> HExpr {
 }
 
 fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
+    crate::js_string::units(a).cmp(crate::js_string::units(b))
 }
 
 impl Lower<'_> {
@@ -280,7 +280,7 @@ impl Lower<'_> {
         }
         // star exports: names not exported here, except `default`; a name two stars bind differently is left out
         for m in stars {
-            let t = match self.link_module(m, m.text()) {
+            let t = match self.link_module(m) {
                 Some(Ok(t)) => t,
                 _ => return self.err(n, &format!("module \"{}\" re-exported by {}", m.text(), f.file_name())),
             };
