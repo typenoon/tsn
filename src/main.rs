@@ -269,42 +269,38 @@ fn main_inner() {
         eprintln!("run `tsn run --help` or `tsn audit --help` for options");
         std::process::exit(2);
     }
-    let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(osvfs::fs()));
+    // A module depends on *how* it was found. Keep the probes of every load
+    // (including the original program before decorator lowering) and of Node's
+    // independent runtime resolver. The collector sits below virtual files.
+    let trace = std::env::var_os("TSN_DEPFILE").map(|_| Arc::new(tsrs_vfs::trackingvfs::FS::new(osvfs::fs())));
+    let fs: Arc<dyn FS> = if let Some(tracker) = trace.clone() {
+        let probes = tracker.clone();
+        resolve::observe_lookups(move |path| probes.add_seen_file(path));
+        Arc::new(bundled::wrap_fs(tracker))
+    } else {
+        Arc::new(bundled::wrap_fs(osvfs::fs()))
+    };
     let cwd = tspath::normalize_path(&std::env::current_dir().unwrap().to_string_lossy());
     let host: &'static Host = Box::leak(Box::new(Host { fs: Arc::clone(&fs), cwd: cwd.clone() }));
     let mut config_path = tspath::get_normalized_absolute_path(&args[2], &cwd);
     if fs.directory_exists(&config_path) {
         config_path = tspath::combine_paths(&config_path, &["tsconfig.json"]);
     }
-    // Both drivers consume this depfile. Let the config parser tell them which
-    // files decided extends (including package metadata and failed probes such
-    // as ./base before ./base.json). Stop tracking before loading the program.
-    let trace = std::env::var_os("TSN_DEPFILE").map(|_| Arc::new(tsrs_vfs::trackingvfs::FS::new(Arc::clone(&fs))));
-    let config_host = trace.as_ref().map(|fs| Host { fs: fs.clone(), cwd: cwd.clone() });
     let (config, mut errs) = tsoptions::get_parsed_command_line_of_config_file(
         &config_path,
         Some(&tsrs_core::CompilerOptions::default()),
         None,
-        config_host.as_ref().unwrap_or(host),
+        host,
         None,
     );
-    // The drivers already key the entry config, which can be generated during
-    // a build. Watching it as a new input would prevent caching that build.
-    let mut original_deps = Vec::new();
-    if let Some(trace) = trace {
-        for path in trace.seen_files() {
-            if path == config_path { continue; }
-            let file = std::path::Path::new(&path);
-            if file.is_file() {
-                original_deps.push(path);
-            } else if file.is_dir() {
-                // A directory can be replaced by an extensionless config.
-                original_deps.push(format!("!dir:{path}"));
-            } else if !file.exists() {
-                original_deps.push(format!("!absent:{path}"));
-            }
+    // The drivers already key the entry config. It can be generated during
+    // this build, so treating it as a new input would prevent caching.
+    let write_deps = |extra: &[String]| {
+        if let Some(t) = &trace {
+            driver::write_depfile(extra, t.seen_files(), &config_path);
         }
-    }
+    };
+    let mut original_deps = Vec::new();
     // An unreadable entry config is reported separately. A parsed config
     // can still carry errors in the file itself or any of its bases.
     if let Some(parsed) = &config {
@@ -313,7 +309,7 @@ fn main_inner() {
     }
     if !errs.is_empty() || config.is_none() {
         // Keep watching the files that could fix the failed lookup or parse.
-        driver::write_depfile(original_deps.into_iter());
+        write_deps(&original_deps);
         let mut r = diag::Report::new();
         for d in &errs {
             let file = d.file().map(|f| (f.file_name().to_string(), f.text().to_string()));
@@ -390,7 +386,7 @@ fn main_inner() {
             program = load_with(original, &fs);
         }
         let output = decorators::lower(program, &config0, host.fs.as_ref(), selected, &mut original_deps, check, |cfg| load_with(cfg, &fs)).unwrap_or_else(|mut report| {
-            driver::write_depfile(program.source_files().iter().map(|f| f.file_name().to_owned()).chain(original_deps.iter().cloned()));
+            write_deps(&original_deps);
             telemetry::write_child_meta("type_err", &report.codes(), None);
             report.finish(&dopts);
             std::process::exit(1)
@@ -475,8 +471,6 @@ fn main_inner() {
     let codegen_config = strictnull::codegen_config(&cg_base, &all_names);
     let strict_null = codegen_config.is_none();
     types::set_strict_null(strict_null);
-    // TSN_DEPFILE (set by `tsn run`, driver.rs): the files this program was loaded from, for the content cache and --watch
-    driver::write_depfile(program.source_files().iter().map(|f| f.file_name().to_string()).chain(original_deps).chain(npm::cts_json_deps(program)));
     prof::mark("lib + npm sources added, program reloaded");
 
     let mut project_files: Vec<P<SourceFile>> = Vec::new();
@@ -519,6 +513,7 @@ fn main_inner() {
             }
         }
         if rep.errors() > 0 {
+            write_deps(&original_deps);
             let codes = rep.codes();
             telemetry::write_child_meta("type_err", &codes, None);
             telemetry::send(&telemetry::Event {
@@ -548,6 +543,7 @@ fn main_inner() {
         project_files = strictnull::same_files(program, &project_files);
     }
     if project_files.is_empty() {
+        write_deps(&original_deps);
         eprintln!("tsn: no input files");
         std::process::exit(1);
     }
@@ -569,6 +565,7 @@ fn main_inner() {
         }
     }
     if rep.errors() > 0 {
+        write_deps(&original_deps);
         let codes = rep.codes();
         telemetry::write_child_meta("type_err", &codes, None);
         telemetry::send(&telemetry::Event {
@@ -643,7 +640,11 @@ fn main_inner() {
             }
         }
     }
-    match compile::build(&mut handle, entry, program, check) {
+    // Lowering resolves additional runtime imports and embedded assets. Keep
+    // failed lookups too so --watch can recover from a missing implementation.
+    let result = compile::build(&mut handle, entry, program, check);
+    write_deps(&original_deps);
+    match result {
         Ok(c) => {
             let libs = telemetry::link_sets_from_c(&c);
             if !check {

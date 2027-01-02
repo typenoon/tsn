@@ -12,9 +12,8 @@
 //!   * the compile options (the tsconfig text, the driver options, every TSN_* environment variable).
 //! A second `tsn run` with nothing changed re-hashes the recorded source files and executes the cached binary directly (no
 //! compiler, no C compiler). Going back to an earlier version of the sources hits its cached binary again.
-//! Known limit: the dependency list is the set of files the compiler loaded; a *new* file that would change how an import resolves
-//! (e.g. adding `./a.ts` next to an `./a/index.ts` that was used) is not seen until one of the recorded files changes. `--no-cache`
-//! forces a rebuild.
+//! The manifest records file and directory probes from both module resolvers. For example, an import of ./a resolved to
+//! ./a/index.ts remains valid only until a higher-priority file such as ./a.ts appears.
 //!
 //! A source entry is turned into a generated tsconfig in the cache: it extends the nearest `tsconfig.json` above the entry when
 //! there is one (so the project's compiler options apply), otherwise it uses tsn's own defaults: `strict`, `target: esnext` and the
@@ -432,23 +431,22 @@ fn options_key(o: &Opts, config: &Path, watched: &mut Vec<PathBuf>) -> String {
     h.hex()
 }
 
-// Generated modules and CommonJS fallbacks rely on higher-priority paths staying absent.
+// Module resolution and generated outputs rely on higher-priority paths staying absent.
 // Source paths are absolute. Explicit Wasm inputs may also be relative. Keep this format in sync with compiler/ts/cache.ts.
 fn absent_file(dep: &Path) -> Option<&Path> {
     dep.to_str()?.strip_prefix("!absent:").map(Path::new)
 }
 
-// Config lookup can skip a directory before trying the same name with .json.
+// A directory can be probed as a file before looking up its contents.
 // Only its kind matters here. Directory contents have separate dependencies.
 fn directory_dep(dep: &Path) -> Option<&Path> {
     dep.to_str()?.strip_prefix("!dir:").map(Path::new)
 }
 
-// LOAD_AS_FILE can find a symlink with an appended extension. The target's
-// extension decides the loader, and its real path determines JSON identity.
-// An identical JS sibling can become a conflicting symlink after decorator emit.
+// Real paths decide module identity and the base directory for nested imports.
+// Include declaration files and suffixed JSON lookups as well as runtime sources.
 fn path_sensitive(name: &str) -> bool {
-    name.ends_with(".json") || name.ends_with(".json.node") || crate::npm::is_js_name(name)
+    is_entry_name(name) || name.ends_with(".json") || name.ends_with(".json.node")
 }
 
 /// The fingerprint of a program: version + options + the content of every dependency (None if a dependency is gone).
@@ -514,12 +512,14 @@ fn cache_context(o: &Opts, home: PathBuf, config: PathBuf, version: String) -> C
     Ctx { home, config, watched_configs, version, options, manifest }
 }
 
-/// The cached executable for the current sources, if any.
-fn cached(c: &Ctx) -> Option<PathBuf> {
+/// Reuse the exact manifest that validated the executable for watch mode.
+/// A concurrent successful build can replace it before a second read.
+fn cached(c: &Ctx) -> Option<(PathBuf, Vec<PathBuf>)> {
     let deps = read_deps(&c.manifest)?;
+    if deps.is_empty() { return None; }
     let fp = fingerprint(&c.version, &c.options, &deps)?;
     let bin = cache_dir().join("bin").join(&fp);
-    bin.is_file().then_some(bin)
+    bin.is_file().then_some((bin, deps))
 }
 
 /// Outcome of a build: the executable (in the cache, or a temp path when the sources changed during the build) and the files to watch.
@@ -799,7 +799,7 @@ fn store(o: &Opts, c: &Ctx, tmp: &Path, prog: PathBuf, deps: Vec<PathBuf>, libs:
         if let Some(path) = directory_dep(d) { return !path.is_dir(); }
         std::fs::metadata(d).and_then(|m| m.modified()).map(|t| t > started).unwrap_or(true)
     });
-    if o.cache && !changed && let Some(fp) = fingerprint(&c.version, &c.options, &deps) {
+    if o.cache && !deps.is_empty() && !changed && let Some(fp) = fingerprint(&c.version, &c.options, &deps) {
         let bindir = cache.join("bin");
         let _ = std::fs::create_dir_all(&bindir);
         let bin = bindir.join(&fp);
@@ -846,13 +846,13 @@ fn touch(p: &Path) {
 /// Cached executable or a fresh build.
 fn obtain(o: &Opts, c: &Ctx) -> Result<Built, BuildErr> {
     if o.cache
-        && let Some(bin) = cached(c)
+        && let Some((bin, deps)) = cached(c)
     {
         if o.verbose {
             eprintln!("tsn: up to date ({})", bin.display());
         }
         touch(&bin);
-        return Ok(Built { exe: bin, deps: read_deps(&c.manifest).unwrap_or_default(), cache_hit: true, libs: vec![] });
+        return Ok(Built { exe: bin, deps, cache_hit: true, libs: vec![] });
     }
     build(o, c)
 }
@@ -1063,15 +1063,36 @@ fn watch(o: &Opts, mut c: Ctx) -> i32 {
     }
 }
 
-/// Record file dependencies and virtual-path exclusions, omitting bundled libraries.
-pub fn write_depfile(names: impl Iterator<Item = String>) {
+/// Deduplicate the probes at their source (trackingvfs), then keep the
+/// smallest set of missing paths. Once a directory is absent, creating a
+/// descendant must create that directory first. Its absence is enough to
+/// validate all the descendants, including during watch polling.
+pub fn write_depfile(extra: &[String], mut probes: Vec<String>, config: &str) {
     let Ok(path) = std::env::var("TSN_DEPFILE") else { return };
-    let mut v: Vec<String> = names.chain(crate::wasm::external_modules())
+    let mut v: Vec<String> = extra.iter().cloned().chain(crate::wasm::external_modules())
         .filter(|n| n.starts_with("!absent:") || n.starts_with("!dir:") || Path::new(n).is_file()).collect();
-    v.sort();
+    probes.sort_unstable(); // an ancestor sorts before all its descendants
+    let mut missing = rustc_hash::FxHashSet::default();
+    for name in &probes {
+        if name == config { continue; }
+        let p = Path::new(name);
+        if p.ancestors().skip(1).any(|a| missing.contains(a)) { continue; }
+        match std::fs::metadata(p) {
+            Ok(m) if m.is_file() => v.push(name.clone()),
+            Ok(m) if m.is_dir() => v.push(format!("!dir:{name}")),
+            Ok(_) => continue,
+            Err(_) => {
+                missing.insert(p);
+                v.push(format!("!absent:{name}"));
+            }
+        }
+    }
+    v.sort_unstable();
     v.dedup();
+    // A partial manifest cannot be used to validate an executable.
+    if v.iter().any(|n| n.contains(['\n', '\r'])) { return; }
     let text: String = v.iter().map(|n| format!("{n}\n")).collect();
-    let _ = std::fs::write(path, text);
+    let _ = write_atomic(Path::new(&path), text.as_bytes());
 }
 
 #[cfg(test)]

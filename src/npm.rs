@@ -36,7 +36,7 @@ pub fn is_js(f: P<SourceFile>) -> bool {
 /// (JSON and raw text modules too: the checker's view of `.json`/`.txt`/`.md` is a type, v2 reads the file directly.)
 pub fn handles(from: &str, spec: &str) -> bool {
     super::nodelib::builtin_name(spec).is_none()
-        && (is_js_name(from) || !resolve::is_path_spec(spec) || spec.ends_with(".json") || is_text_name(spec) || (is_js_name(spec) && dir_of(from).join(spec).is_file()))
+        && (is_js_name(from) || !resolve::is_path_spec(spec) || spec.ends_with(".json") || is_text_name(spec) || (is_js_name(spec) && resolve::disk_file(&dir_of(from).join(spec))))
 }
 
 // Malformed attributes can have arbitrary expression values. Node::text() panics
@@ -522,30 +522,6 @@ fn cts_json_specs(c: &mut tsrs_checker::Checker, f: P<SourceFile>) -> Vec<P<Node
     specs
 }
 
-/// These files are embedded by the HIR without becoming checker sources.
-/// Record missing candidates in LOAD_AS_FILE order: adding a higher-priority
-/// file must invalidate even an otherwise unchanged fallback. If the literal
-/// is a directory the absence check fails, so a directory lookup is not cached.
-pub fn cts_json_deps(program: &Program) -> impl Iterator<Item = String> + '_ {
-    program.source_files().iter().copied().filter(|f| !f.is_declaration_file() && f.file_name().ends_with(".cts")).flat_map(move |f| {
-        let mut c = program.get_type_checker(&Default::default());
-        let dir = dir_of(f.file_name());
-        let mut deps = Vec::new();
-        for a in cts_json_specs(&mut c, f) {
-            let path = resolve::normalize(&dir.join(a.text()));
-            for ext in ["", ".js", ".json", ".node"] {
-                let name = format!("{}{ext}", path.display());
-                if std::path::Path::new(&name).is_file() {
-                    deps.push(name);
-                    break;
-                }
-                deps.push(format!("!absent:{name}"));
-            }
-        }
-        deps
-    })
-}
-
 /// The module specifiers a file loads: `import … from` / `import "…"` (not `import type`), `export … from`
 /// (not `export type`), and in JavaScript files `require("lit")` anywhere, with the loader kind.
 pub fn specifiers(f: P<SourceFile>) -> Vec<(P<Node>, RKind)> {
@@ -638,7 +614,7 @@ fn resolve_ts_relative(dir: &Path, spec: &str) -> Option<std::path::PathBuf> {
             cands.push(std::path::PathBuf::from(format!("{s}{ext}")));
         }
     }
-    cands.into_iter().find(|p| p.is_file()).map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+    cands.into_iter().find(|p| resolve::disk_file(p)).map(|p| std::fs::canonicalize(&p).unwrap_or(p))
 }
 
 fn script_kind_of(name: &str) -> tsrs_core::ScriptKind {

@@ -41,7 +41,7 @@ Everything after the entry belongs to the program, and a leading `--` is dropped
 tsn run app.ts -- --port 8080
 ```
 
-> **Cache note.** The cache records the files the build read. A new file that changes how an import resolves goes unnoticed until one of the recorded files changes. For example, adding `./a.ts` next to an `./a/index.ts` that was being used has no effect until then. Pass `--no-cache` once in that case (`src/driver.rs`, module comment).
+> **Module resolution and the cache.** The compiler records package manifests and paths it tried before selecting a module. For example, if `./a` resolves to `./a/index.ts`, adding `./a.ts` triggers a rebuild. The same dependency list drives `--watch`. Adding an unrelated file in that directory does not invalidate this lookup.
 
 ---
 

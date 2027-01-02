@@ -16,14 +16,15 @@ export function dependencyList(path: string): string[] {
   return readText(path).split("\n").filter((line) => line.length > 0);
 }
 
-// Shared with src/driver.rs. Generated outputs and fallbacks rely on absent paths.
+// Shared with src/driver.rs. Generated outputs and module lookups rely on absent paths.
 const absent = "!absent:";
-// A directory may be replaced by a config file. Ignore changes to its contents.
+// A lookup directory may be replaced by a file. Ignore changes to its contents.
 const directory = "!dir:";
 
-// LOAD_AS_FILE can resolve a suffixed symlink to JSON.
+// Real paths decide module identity and the base directory for nested imports.
 function pathSensitive(name: string): boolean {
-  return name.endsWith(".json") || name.endsWith(".json.node") || name.endsWith(".js") || name.endsWith(".mjs") || name.endsWith(".cjs");
+  return name.endsWith(".ts") || name.endsWith(".mts") || name.endsWith(".cts") || name.endsWith(".tsx")
+    || name.endsWith(".json") || name.endsWith(".json.node") || name.endsWith(".js") || name.endsWith(".mjs") || name.endsWith(".cjs");
 }
 
 function stamp(path: string): string {
@@ -94,12 +95,12 @@ function fingerprint(key: string, deps: string[], project: string[]): string {
   for (const file of deps) {
     hash.update(JSON.stringify(file));
     if (file.startsWith(absent)) {
-      if (stamp(file)) throw new Error("Generated module path now exists");
+      if (stamp(file)) throw new Error("Module lookup path now exists");
     } else if (file.startsWith(directory)) {
-      if (!stamp(file)) throw new Error("Config lookup directory changed");
+      if (!stamp(file)) throw new Error("Lookup directory changed");
     } else {
       hash.update(readFileSync(file));
-      // JSON identity and decorator sibling checks depend on the resolved path (src/driver.rs).
+      // Match the real-path check in src/driver.rs.
       if (pathSensitive(file)) {
         const target = realpathSync(file);
         if (target !== file) hash.update(JSON.stringify(["json-realpath", target]));

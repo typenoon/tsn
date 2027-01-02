@@ -48,6 +48,29 @@ pub trait Fs {
 /// The operating system's file system.
 pub struct OsFs;
 
+// A compiler child builds one program. Report the exact Node lookups to
+// its dependency collector, including missing targets and package manifests.
+// Keep the resolver independent of the checker and usable in isolation.
+type Observer = Box<dyn Fn(&str) + Send + Sync>;
+static LOOKUPS: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
+
+pub fn observe_lookups(observe: impl Fn(&str) + Send + Sync + 'static) {
+    assert!(LOOKUPS.set(Box::new(observe)).is_ok());
+}
+
+fn probe(p: &Path) {
+    if let Some(observe) = LOOKUPS.get()
+        && let Some(path) = p.to_str()
+    {
+        observe(path);
+    }
+}
+
+pub fn disk_file(p: &Path) -> bool {
+    probe(p);
+    p.is_file()
+}
+
 // Shared by the npm resolver and the tsrs host for a single compiler invocation.
 type GeneratedJs = FxHashMap<String, (String, Option<Format>)>;
 static GENERATED_JS: std::sync::OnceLock<GeneratedJs> = std::sync::OnceLock::new();
@@ -63,12 +86,14 @@ pub fn is_generated_js(name: &str) -> bool {
 
 impl Fs for OsFs {
     fn is_file(&self, p: &Path) -> bool {
-        p.is_file() || p.to_str().is_some_and(is_generated_js)
+        disk_file(p) || p.to_str().is_some_and(is_generated_js)
     }
     fn is_dir(&self, p: &Path) -> bool {
+        probe(p);
         p.is_dir()
     }
     fn read(&self, p: &Path) -> Option<String> {
+        probe(p);
         std::fs::read_to_string(p).ok()
     }
     fn real(&self, p: &Path) -> PathBuf {
