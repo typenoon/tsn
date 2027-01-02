@@ -54,3 +54,4 @@ function thrower(): never {
   throw new SyntaxError("final");
 }
 try { thrower(); } finally { console.log("last finally"); }
+// tsn-node-source-map

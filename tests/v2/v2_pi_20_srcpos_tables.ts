@@ -1226,3 +1226,4 @@ const o: { f?: () => void } = {};
 // @ts-ignore
 const g = (k) => { o.f(k); };
 g(3);
+// tsn-node-source-map

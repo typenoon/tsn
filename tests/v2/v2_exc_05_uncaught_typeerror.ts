@@ -7,3 +7,4 @@ function read(b: any): number {
 }
 console.log(read(boxes[0]));
 console.log(read(boxes[1]));
+// tsn-node-source-map

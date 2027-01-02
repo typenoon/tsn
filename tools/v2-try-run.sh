@@ -85,8 +85,34 @@ for f in t/*; do
   # tests named *_pty_* run under a pseudo-terminal driven by the //@pty lines of their source (tools/v2-pty.py)
   PTY=""; case $n in *_pty_*) PTY="python3 -I $PWD/tools/v2-pty.py main.ts --";; esac
   (cd $d && $TIMEOUT 30 env $xe $PTY ./p > got.txt 2>&1; echo "exit $?" >> got.txt)
-  (cd $d && $TIMEOUT 120 $PTY $NODE --experimental-transform-types --no-warnings main.ts > exp.txt 2>&1; echo "exit $?" >> exp.txt)
-  if grep -q '^//= ' $d/main.ts; then { sed -n 's#^//= ##p' $d/main.ts; echo "exit ${xx:-0}"; } > $d/exp.txt; fi
+  if grep -q '^//= ' $d/main.ts; then
+    { sed -n 's#^//= ##p' $d/main.ts; echo "exit ${xx:-0}"; } > $d/exp.txt
+  elif grep -qx '// tsn-node-source-map' "$d/main.ts"; then
+    # Tests of uncaught error reports compare Node's source-mapped TS
+    # filename, excerpt and caret, which are different in strip-only mode.
+    (cd $d && $TIMEOUT 120 $PTY $NODE --experimental-transform-types --no-warnings main.ts > exp.txt 2>&1; echo "exit $?" >> exp.txt)
+  else
+    # Prefer type erasure. Node 24's full TS transform turns an assignment
+    # like [,] = it into [] = it, erasing an observable call to next().
+    # Decide from syntax before execution. Never retry a failing program in
+    # another mode or run a side effect twice to select a reference.
+    if ! node_mode=$($TIMEOUT 30 "$NODE" --no-warnings -e '
+      const fs = require("node:fs"), {stripTypeScriptTypes} = require("node:module");
+      const dir = process.argv[1];
+      let mode = "--experimental-strip-types";
+      for (const file of fs.readdirSync(dir, {recursive: true})) {
+        if (!/\.[cm]?ts$/.test(file) || /\.d\.[cm]?ts$/.test(file)) continue;
+        try { stripTypeScriptTypes(fs.readFileSync(dir + "/" + file, "utf8")); }
+        catch (error) {
+          if (error.code !== "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") throw error;
+          mode = "--experimental-transform-types";
+          break;
+        }
+      }
+      console.log(mode);
+    ' "$d"); then echo "FAIL $n (Node syntax check)"; fail=$((fail+1)); continue; fi
+    (cd $d && $TIMEOUT 120 $PTY $NODE "$node_mode" --no-warnings main.ts > exp.txt 2>&1; echo "exit $?" >> exp.txt)
+  fi
   # uncaught errors: Node's stack frames name its own internals (and its version); tsn prints the frame it knows.
   # Compare without the frame lines (docs/REPORT-v2exc.md: stack format)
   sedi -e '/^    at /d' $d/got.txt; sedi -e '/^    at /d' -e '/^Node\.js v[0-9]/d' $d/exp.txt

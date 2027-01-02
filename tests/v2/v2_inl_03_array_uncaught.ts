@@ -3,3 +3,4 @@ const xs = [1, 2, 3];
 console.log(xs.map((x) => x + 1).join(","));
 const cb: any = 5;
 console.log(xs.filter(cb));
+// tsn-node-source-map

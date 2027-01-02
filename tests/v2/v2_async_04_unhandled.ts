@@ -7,3 +7,4 @@ async function load(name: string): Promise<string> {
 load("ok").then((v) => console.log("loaded", v));
 load("toolong");
 console.log("sync end");
+// tsn-node-source-map

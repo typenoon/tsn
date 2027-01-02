@@ -143,3 +143,4 @@ function boom(x: number): number {
 let b = 0;
 for (let i = 0; i < 5; i++) b += boom(i);
 console.log(b);
+// tsn-node-source-map

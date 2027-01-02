@@ -5,3 +5,4 @@ class Counter { n!: number; constructor() { Object.defineProperty(this, "n", { v
 const c: any = new Counter();
 console.log("before");
 c.n += 2;
+// tsn-node-source-map

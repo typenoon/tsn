@@ -8,3 +8,4 @@ function inner(b: any, n: number): number {
   return a.length + b.deep().missing(a);
 }
 console.log(inner(new Box(), 2));
+// tsn-node-source-map

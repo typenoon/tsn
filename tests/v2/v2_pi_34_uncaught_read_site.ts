@@ -7,3 +7,4 @@ function read(x: any): any {
 }
 console.log([1].map(() => { try { return read(o); } catch (e) { return (e as Error).message; } }));
 [o].forEach((x) => { console.log(x.a.b === null); console.log(x.a.b.c.d); });
+// tsn-node-source-map

@@ -6,3 +6,4 @@ function h(s: string) { try { g(5); } catch (e) { console.log(s, (e as Error).me
 h("caught:"); h("again:");
 console.log(g(0), k);
 console.log(g(1), g(2));
+// tsn-node-source-map

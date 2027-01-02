@@ -32,3 +32,4 @@ setTimeout(() => {
   process.on("exit", (c) => console.log("exit", c));
   Promise.reject(new Error("now fatal"));
 }, 30);
+// tsn-node-source-map

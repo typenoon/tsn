@@ -3,3 +3,4 @@
 declare const hostEnv: { name: string };
 console.log("before");
 console.log(hostEnv.name);
+// tsn-node-source-map

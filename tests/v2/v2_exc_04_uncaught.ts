@@ -9,3 +9,4 @@ function check(v: number): number {
 console.log(check(1));
 console.log(check(5));
 console.log("not reached");
+// tsn-node-source-map
