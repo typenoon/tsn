@@ -1007,6 +1007,10 @@ impl<'a> Ev<'a> {
                 },
                 _ => V::Unk,
             },
+            Op::Prim(Prim::IterSkip, a) if a.len() == 1 => match self.iter_next(&g(&a[0])) {
+                Some(_) => V::Undef,
+                None => V::Unk,
+            },
             Op::Prim(Prim::IterNextOrUndef, a) if a.len() == 1 => match self.iter_next(&g(&a[0])) {
                 Some(v) => v.unwrap_or(V::Undef),
                 None => V::Unk,

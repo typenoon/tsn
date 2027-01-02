@@ -17,6 +17,8 @@ pub enum Prim {
     IterValue,
     /// (it) → next value, or undefined when done (array destructuring)
     IterNextOrUndef,
+    /// (it) → undefined: elision steps without observing the result's value
+    IterSkip,
     /// (it) → array of the remaining values
     IterRest,
     /// (it) → undefined: IteratorClose when the iterator is not done
@@ -86,6 +88,7 @@ impl Prim {
             Prim::IterStep => "tsn2_iter_step",
             Prim::IterValue => "tsn2_iter_value",
             Prim::IterNextOrUndef => "tsn2_iter_next_or_undef",
+            Prim::IterSkip => "tsn2_iter_skip",
             Prim::IterRest => "tsn2_iter_rest",
             Prim::IterClose => "tsn2_iter_close",
             Prim::IterCloseQuiet => "tsn2_iter_close_quiet",
@@ -181,6 +184,45 @@ impl Lower<'_> {
         Ok(mk(EK::Cond(Box::new(is_undef), Box::new(d), Box::new(mk(EK::Read(t))))))
     }
 
+    /// Finish an array binding or assignment pattern. The record is acquired *outside* the
+    /// protected region. A failed next/done/value marks it done in the runtime, so only
+    /// failures of the consumer (defaults, nested patterns, references and stores) close it.
+    fn finish_array_pattern(&self, n: P<Node>, it: Var, start: usize, out: &mut Vec<HStmt>) {
+        let close = |p| HStmt::Expr(prim(p, vec![mk(EK::Read(it))]));
+        // Keep plain [a, b] patterns in one block for tuple prediction and pair folding.
+        // Match the lowered operations, not just identifiers in the source: a type check
+        // or a property store can still throw. Local/cell/module writes never call JS.
+        let plain = out[start..].iter().all(|s| {
+            let v = match s {
+                HStmt::Let(_, Some(v)) => v,
+                HStmt::Expr(HExpr { k: EK::Assign(Place::Var(_), None, v), .. }) => v.as_ref(),
+                HStmt::Expr(v) => v,
+                _ => return false,
+            };
+            match &v.k {
+                EK::Prim(Prim::IterNextOrUndef | Prim::IterSkip | Prim::IterRest, args) =>
+                    matches!(args.as_slice(), [HExpr { k: EK::Read(r), .. }] if *r == it),
+                EK::Bool(_) => true, // module initialization flag
+                _ => false,
+            }
+        });
+        if plain {
+            out.push(close(Prim::IterClose));
+            return;
+        }
+        let body = out.split_off(start);
+        let e = self.tmp(n, "iter_exc");
+        // Preserve the original throw even when looking up or calling return throws.
+        // A generator can also be resumed by .return() during a yield in the pattern:
+        // it must run the normal close, whose error wins over the return completion.
+        // Both closes set [[Done]] first, so the finally after a throw is a no-op.
+        out.push(HStmt::Try {
+            body,
+            catch: Some((Some(e), vec![close(Prim::IterCloseQuiet), HStmt::Throw(mk(EK::Read(e)), u32::MAX)])),
+            finally: Some(vec![close(Prim::IterClose)]),
+        });
+    }
+
     /// Bind (declarations / parameters: `decl` = the BindingElement / VariableDeclaration / Parameter owning `name`)
     /// the value `v` to a binding name.
     pub(super) fn bind(&mut self, decl: P<Node>, name: P<Node>, v: HExpr, out: &mut Vec<HStmt>) -> Res<()> {
@@ -224,9 +266,10 @@ impl Lower<'_> {
             Kind::ArrayBindingPattern => {
                 let it = self.tmp(name, "iter");
                 out.push(HStmt::Let(it, Some(prim(Prim::GetIterator, vec![v]))));
+                let start = out.len();
                 for &e in name.elements() {
                     if e.kind() == Kind::OmittedExpression || e.as_binding_element().name().is_none() {
-                        out.push(HStmt::Expr(prim(Prim::IterNextOrUndef, vec![mk(EK::Read(it))])));
+                        out.push(HStmt::Expr(prim(Prim::IterSkip, vec![mk(EK::Read(it))])));
                         continue;
                     }
                     let be = e.as_binding_element();
@@ -240,7 +283,7 @@ impl Lower<'_> {
                     let val = self.with_default(e, got, be.initializer(), nm.as_deref(), out)?;
                     self.bind(e, target, val, out)?;
                 }
-                out.push(HStmt::Expr(prim(Prim::IterClose, vec![mk(EK::Read(it))])));
+                self.finish_array_pattern(name, it, start, out);
                 Ok(())
             }
             _ => self.err(name, "binding name"),
@@ -311,9 +354,10 @@ impl Lower<'_> {
             Kind::ArrayLiteralExpression => {
                 let it = self.tmp(target, "iter");
                 out.push(HStmt::Let(it, Some(prim(Prim::GetIterator, vec![v]))));
+                let start = out.len();
                 for &e in target.as_array_literal_expression().elements.nodes() {
                     match e.kind() {
-                        Kind::OmittedExpression => out.push(HStmt::Expr(prim(Prim::IterNextOrUndef, vec![mk(EK::Read(it))]))),
+                        Kind::OmittedExpression => out.push(HStmt::Expr(prim(Prim::IterSkip, vec![mk(EK::Read(it))]))),
                         Kind::SpreadElement => {
                             let rest = prim(Prim::IterRest, vec![mk(EK::Read(it))]);
                             self.assign_to(e.as_spread_element().expression, rest, out)?;
@@ -325,7 +369,7 @@ impl Lower<'_> {
                         }
                     }
                 }
-                out.push(HStmt::Expr(prim(Prim::IterClose, vec![mk(EK::Read(it))])));
+                self.finish_array_pattern(target, it, start, out);
                 Ok(())
             }
             _ => {

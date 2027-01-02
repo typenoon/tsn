@@ -127,7 +127,7 @@ TSN2_FN TsnV tsn2_iter_seg_field(TsnV it, TsnV v) {
 TSN2_FN bool tsn2_gen_plain(TsnV next, TsnV it);   // a generator object with the built-in `next` (tsn2_async.h)
 TSN2_FN bool tsn2_gen_step(TsnV g, TsnV *out);
 // IteratorStep: false when done or on a raised exception (the record is then done: no close follows)
-TSN2_FN bool tsn2_iter_generic_step(TsnV itv) {
+static inline bool tsn2_iter_generic_advance(TsnV itv, bool read_value) {
 #ifdef TSN2_ICUSEG
   if (tsn2_segment_plain(itv)) return tsn2_segment_advance(itv, false);
 #endif
@@ -142,9 +142,24 @@ TSN2_FN bool tsn2_iter_generic_step(TsnV itv) {
   if (!tsn2_isobj(r)) { tsn2_iter_result_fail(r); return false; }
   TsnV d = tsn2_getk(r, tsn2_k_done); if (tsn2_pend) return false;
   if (tsn2_truthy(d)) return false;
+  if (!read_value) return true;
   TsnV v = tsn2_getk(r, tsn2_k_value); if (tsn2_pend) return false;
   tsn2_iter_setcur(itv, v);
   return true;
+}
+
+TSN2_FN bool tsn2_iter_generic_step(TsnV itv) { return tsn2_iter_generic_advance(itv, true); }
+
+// Elision uses IteratorStep, not IteratorStepValue. Built-in cursors produce
+// the element as part of next itself. A user result can have a value getter.
+TSN2_FN TsnV tsn2_iter_skip(TsnV it) {
+  if (TSN2_IT(it)->kind != TSN2_IT_GENERIC) {
+    (void)tsn2_iter_next_or_undef(it);
+  } else if (!TSN2_IT(it)->done && !tsn2_iter_generic_advance(it, false)) {
+    TSN2_IT(it)->done = 1;
+    TSN2_IT(it)->cur = TSN2_UNDEF;
+  }
+  return TSN2_UNDEF;
 }
 
 // IteratorClose(iterator, NormalCompletion(unused))
@@ -209,6 +224,11 @@ TSN2_FN TsnV tsn2_get_iterator_pr_at(TsnIter2 *at, TsnV v) { if (tsn2_iter_is_pr
 TSN2_FN TsnV tsn2_iter_next_pr(TsnV it) {
   if (tsn2_iter_is_pr(it)) { uint8_t n = TSN2_IT(it)->pad_; if (n < 3) TSN2_IT(it)->pad_ = n + 1; return n == 1 ? TSN2_IT(it)->cur : n == 2 ? TSN2_IT(it)->keys : TSN2_UNDEF; }
   return tsn2_iter_next_or_undef(it);
+}
+TSN2_FN TsnV tsn2_iter_skip_pr(TsnV it) {
+  if (!tsn2_iter_is_pr(it)) return tsn2_iter_skip(it);
+  (void)tsn2_iter_next_pr(it);
+  return TSN2_UNDEF;
 }
 TSN2_FN TsnV tsn2_iter_close_pr(TsnV it) { return tsn2_iter_is_pr(it) ? TSN2_UNDEF : tsn2_iter_close(it); }
 TSN2_FN TsnV tsn2_iter_close_quiet_pr(TsnV it) { return tsn2_iter_is_pr(it) ? TSN2_UNDEF : tsn2_iter_close_quiet(it); }

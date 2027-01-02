@@ -323,6 +323,7 @@ pub fn rest_local(m: &mir::Func, iter_ok: bool) -> bool {
                         super::hir::Prim::IterStep
                             | super::hir::Prim::IterValue
                             | super::hir::Prim::IterNextOrUndef
+                            | super::hir::Prim::IterSkip
                             | super::hir::Prim::IterClose
                             | super::hir::Prim::IterCloseQuiet,
                         xs,

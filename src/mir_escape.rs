@@ -214,7 +214,7 @@ fn uses<'a>(f: &'a Func, p: Option<&FuncPred>) -> (FxHashMap<ValId, Vec<U<'a>>>,
                 // record is in the caller's frame. Arbitrary literals in the
                 // opt-in analysis can also acquire an own method.
                 Op::Prim(Prim::GetIterator, xs) => xs.iter().for_each(|x| add(*x, U::Esc("iterator"))),
-                Op::Prim(Prim::IterStep | Prim::ForInStep | Prim::IterClose | Prim::IterCloseQuiet, xs) if xs.len() == 1 => add(xs[0], U::Ok),
+                Op::Prim(Prim::IterStep | Prim::IterSkip | Prim::ForInStep | Prim::IterClose | Prim::IterCloseQuiet, xs) if xs.len() == 1 => add(xs[0], U::Ok),
                 Op::Prim(Prim::IterValue | Prim::IterNextOrUndef, xs) if xs.len() == 1 => add(xs[0], U::Load(d, None)),
                 // (the rest of the values go into a new array)
                 Op::Prim(Prim::IterRest, xs) if xs.len() == 1 => add(xs[0], U::Expose),

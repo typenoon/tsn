@@ -224,6 +224,7 @@ TSN2_FN __attribute__((noinline)) bool tsn2_iter_step_any(TsnV itv) {
     if (i >= a->len) break;
     TsnV v = tsn2_arr_get(a, i);
     if (v == TSN2_HOLE) { char b[16]; int l = snprintf(b, sizeof b, "%u", i); v = tsn2_get_proto(a->hc->proto, tsn2_intern(b, (size_t)l), TSN2_IT(itv)->src); }
+    if (tsn2_pend) break; // an inherited getter threw during the step
     tsn2_iter_setcur(itv, v); TSN2_IT(itv)->i = i + 1;
     return true;
   }

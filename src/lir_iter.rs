@@ -204,7 +204,7 @@ fn kv_pairs(f: &mut LFunc) {
         for i in &b.insts {
             let Some(("tsn2_get_iterator", v)) = rt(&i.op) else { continue };
             let Some(&("tsn2_iter_value", it)) = def.get(&v) else { continue };
-            if uses[v as usize] == 1 && only(i.dst, &["tsn2_iter_next_or_undef", "tsn2_iter_close", "tsn2_iter_close_quiet"]) {
+            if uses[v as usize] == 1 && only(i.dst, &["tsn2_iter_next_or_undef", "tsn2_iter_skip", "tsn2_iter_close", "tsn2_iter_close_quiet"]) {
                 pairs.entry(it).or_default().push((v, i.dst));
             }
         }
@@ -239,6 +239,7 @@ fn kv_pairs(f: &mut LFunc) {
                 "tsn2_iter_value" if its.contains(&x) => "tsn2_iter_value_pr",
                 "tsn2_get_iterator" if ren.contains_key(&x) && ren.contains_key(&dst) => "tsn2_get_iterator_pr",
                 "tsn2_iter_next_or_undef" if ren.contains_key(&x) => "tsn2_iter_next_pr",
+                "tsn2_iter_skip" if ren.contains_key(&x) => "tsn2_iter_skip_pr",
                 "tsn2_iter_close" if ren.contains_key(&x) => "tsn2_iter_close_pr",
                 "tsn2_iter_close_quiet" if ren.contains_key(&x) => "tsn2_iter_close_quiet_pr",
                 other => other,
@@ -319,7 +320,7 @@ pub fn local_arrays(f: &mut LFunc) {
     }
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         if let LOp::Rt("tsn2_iter_step" | "tsn2_iter_value" | "tsn2_iter_close" | "tsn2_iter_close_quiet" |
-            "tsn2_iter_next_or_undef", args) = &i.op && let [it] = args.as_slice() {
+            "tsn2_iter_next_or_undef" | "tsn2_iter_skip", args) = &i.op && let [it] = args.as_slice() {
             allowed[*it as usize] += 1;
         }
     }

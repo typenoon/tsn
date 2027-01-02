@@ -1966,7 +1966,7 @@ impl<'a> G<'a> {
             }
             if saw_init {
                 match &ins.op {
-                    Op::Prim(Prim::IterNextOrUndef, xs) if xs.first() == Some(&it_val) => step += 1,
+                    Op::Prim(Prim::IterNextOrUndef | Prim::IterSkip, xs) if xs.first() == Some(&it_val) => step += 1,
                     Op::Prim(Prim::IterStep | Prim::IterRest, xs) if xs.first() == Some(&it_val) => return None,
                     _ => {}
                 }
@@ -3652,7 +3652,7 @@ impl<'a> G<'a> {
                                 }
                             }
                         }
-                        Op::Prim(Prim::IterClose | Prim::IterCloseQuiet, xs) if xs.len() == 1 => {
+                        Op::Prim(Prim::IterClose | Prim::IterCloseQuiet | Prim::IterSkip, xs) if xs.len() == 1 => {
                             let it = v(self, xs[0]);
                             if !it.top
                                 && it.prim == 0
