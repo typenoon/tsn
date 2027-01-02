@@ -1,4 +1,4 @@
-// Keep the documented entries in sync with docs/unsupported.md.
+// The catalog array is generated from docs/unsupported.md by tools/sync-diagnostics.py.
 interface Entry {
   code: string;
   title: string;
@@ -199,12 +199,12 @@ const catalog: Entry[] = [
   {
     code: "TSN2040",
     title: "Node built-in module API",
-    documentation: "## TSN2040 — Node built-in module API\n**What:** a function, overload or option of a Node built-in module (`fs`, `path`, `process`, `child_process`, `net`, `http`, `events`, streams, …) tsn does not implement yet.\n**Why:** Node's built-in modules are reimplemented natively (lib/node), one API at a time.\n**Rewrite:** use a supported overload (often the synchronous or promise form), or check lib/node for what exists.\nBefore: `fs.watch(dir, { recursive: true }, cb)`\nAfter:  `// poll: setInterval(() => fs.statSync(file), 500)`\n",
+    documentation: "## TSN2040 — Node built-in module API\n**What:** a function, overload or option of a Node built-in module (`fs`, `path`, `process`, `child_process`, `net`, `http`, `events`, streams, …) tsn does not implement yet.\nOn project TypeScript sources, `tsn check` warns about direct calls to imported functions and constructors whose implementation immediately reports an unsupported operation. `--strict-runtime` makes these warnings errors. A conditional refusal for a particular option is outside this check.\n**Why:** Node's built-in modules are reimplemented natively (lib/node), one API at a time.\n**Rewrite:** use a supported overload (often the synchronous or promise form), or check lib/node for what exists.\nBefore: `fs.watch(dir, { recursive: true }, cb)`\nAfter:  `// poll: setInterval(() => fs.statSync(file), 500)`\n",
   },
   {
     code: "TSN2041",
     title: "Web / global API",
-    documentation: "## TSN2041 — Web / global API\n**What:** `fetch`, `URL`, `AbortController`, timers, `structuredClone`, `console` or another global in a form tsn does not implement yet.\n**Why:** globals are reimplemented natively, one API and option at a time.\n**Rewrite:** use the basic form of the API.\nBefore: `console.table(rows)`\nAfter:  `for (const r of rows) console.log(r)`\n",
+    documentation: "## TSN2041 — Web / global API\n**What:** `fetch`, `URL`, `AbortController`, timers, `structuredClone`, `console` or another global in a form tsn does not implement yet.\nThis includes direct calls to known missing ECMAScript built-ins. A declaration describes the TypeScript API, even when the native runtime has no such method. `tsn check` warns about these calls and `tsn check --strict-runtime` rejects them.\n**Why:** globals are reimplemented natively, one API and option at a time.\n**Rewrite:** use a supported form or provide a fallback for missing methods.\nBefore: `console.table(rows)`\nAfter:  `for (const r of rows) console.log(r)`\n",
   },
   {
     code: "TSN2042",

@@ -4,6 +4,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+python3 tools/sync-diagnostics.py --check
 # --graph also bootstraps the edge checker. All drivers keep the same Rust/tsrs core.
 graph_mode=0
 if [[ ${1:-} == --graph ]]; then graph_mode=1; shift; fi

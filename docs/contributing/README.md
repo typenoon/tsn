@@ -67,6 +67,8 @@ Every `TSNxxxx` diagnostic code documented in [docs/unsupported.md](../unsupport
 
 ---
 
+After changing a diagnostic in `docs/unsupported.md`, run `python3 tools/sync-diagnostics.py` and commit the regenerated array in `compiler/ts/catalog.ts`. Bootstrap runs the generator in check mode before building either driver and compares the output of every `explain` command with the Rust core.
+
 ### 2.4 Cross-check the installed compiler
 
 On Linux x86_64 with Node 24.22.2, Python 3, Bash, GCC and GNU coreutils, build and extract the package in a fresh directory. Include the bundled Node declarations. Run the same check as the Linux x86_64 job in the manually dispatched CI workflow.
