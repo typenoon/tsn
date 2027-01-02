@@ -199,12 +199,13 @@ jobs:
             tests/v2/v2_compat_21_dict_class_instance.ts \
             tests/v2/v2_compat_38_regex_split_matchall_spec.ts \
             tests/v2/v2_opt_154_ta_dv_fast.ts
-          if grep -E '^(DIFF|FORGE_BUILD) ' /tmp/forge-ab/results.txt; then
-            for n in $(grep -E '^(DIFF|FORGE_BUILD) ' /tmp/forge-ab/results.txt | awk '{ print $2 }'); do
-              echo "== $n"; tail -20 /tmp/forge-ab/$n/f.log; diff /tmp/forge-ab/$n/ref.out /tmp/forge-ab/$n/f.out | head -20
-            done
-            exit 1
-          fi
+          # Equal exit codes can also mean both sides timed out or crashed.
+          cat /tmp/forge-ab/results.txt
+          awk '$1 != "SAME" || NF != 2 || seen[$2]++ { exit 1 } END { if (NR != 12) exit 1 }' /tmp/forge-ab/results.txt
+          while read -r status name; do
+            test "$(cat "/tmp/forge-ab/$name/ref.code")" = 0
+            test "$(cat "/tmp/forge-ab/$name/f.code")" = 0
+          done < /tmp/forge-ab/results.txt
 
       - name: Package & verify release archive (Forge default + --release C)
         run: |
@@ -228,3 +229,7 @@ jobs:
           TSN: /tmp/rel-verify/tsn-ci-smoke-${{ matrix.target }}/bin/tsn
           HOME: /tmp/rel-verify/home
         run: python3 tools/test-sigpipe.py
+
+      - name: Check packaged compiler and runtime against Node
+        if: matrix.target == 'linux-x86_64'
+        run: bash tools/check-runtime.sh /tmp/rel-verify/tsn-ci-smoke-${{ matrix.target }}/bin/tsn

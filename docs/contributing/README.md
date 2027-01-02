@@ -34,6 +34,8 @@ RTPGO=1 V2_VERIFY=0 tools/v2-try.sh                  # compile as `tsn run` does
 
 By default the C is compiled with `-DTSN2_VERIFY` (turned off by `V2_VERIFY=0`), and every program also runs under `TSN2_GC_STRESS=1` (turned off by `V2_STRESS=0`).
 
+For fixtures without explicit expected output, the runner inspects the TypeScript syntax before execution. It asks Node to erase types when possible. A full transform is required for constructs such as parameter properties and enums. This matters for observable syntax such as `[,] = iterator`, where the full transform in Node 24.22.2 can drop an iterator step. Tests of Node’s source-mapped uncaught error report include `// tsn-node-source-map` on its own line. This selects the full transform to preserve the same TypeScript filename, source excerpt and caret. Confirm a surprising difference with plain JavaScript before changing the compiler.
+
 Before running any tests, `tools/v2-try.sh` checks three runtime invariants:
 
 1. Outside `rt/tsn2_arr.h`, no code touches array storage directly (`->el`).
@@ -64,6 +66,28 @@ Every `TSNxxxx` diagnostic code documented in [docs/unsupported.md](../unsupport
 ```
 
 ---
+
+### 2.4 Cross-check the installed compiler
+
+On Linux x86_64 with Node 24.22.2, Python 3, Bash, GCC and GNU coreutils, build and extract the package in a fresh directory. Include the bundled Node declarations. Run the same check as the Linux x86_64 job in the manually dispatched CI workflow.
+
+```bash
+work=$(mktemp -d)
+tools/package-release.sh local "$work/tsn.tar.gz"
+tar -xzf "$work/tsn.tar.gz" -C "$work"
+tools/check-runtime.sh "$work/tsn-local-linux-x86_64/bin/tsn"
+```
+
+| If you change | Independent evidence to keep |
+| --- | --- |
+| Pattern lowering or iterator helpers | Compare the order of getters, stores, throws and cleanup with Node. The two native backends share lowering and can agree on the same error. Test suspension and GC separately. |
+| Module lookup or caching | Compare warm builds with a clean build and an explicit expected value after each edit. Check real cache hits on unchanged inputs, recovery from missing modules and absence of spurious restarts on unrelated edits. Run both drivers. |
+| File I/O | Make a timer in the same process provide the bytes needed for completion. An external watchdog checks progress, exactly one success marker and natural exit. Include cancellation, error and descriptor ownership cases. |
+| A built-in | Check declarations, runtime presence and observable behavior separately. An available property may still throw, truncate data or return the wrong result. Add a direct behavior test under `tests/v2`. |
+
+For a different set of programs run `python3 tools/fv/check_iterator_close.py /path/to/bin/tsn --seed 991 --cases 64` with `TSN_HOME` and `TSN_LIB` pointing to the matching package and its `lib` directory. The generator combines binding and assignment forms, nesting, elisions and failure points. On a mismatch it keeps the original and a smaller reproducer when replay succeeds under `iterator-failures/`. Review the reduced program against the language rules, fix the shared operation, then add a small ordinary regression. Retain the seed and backend in a bug report.
+
+The [built-in check](../../tools/fv/check_builtin_api.py) enumerates selected data properties on a pinned Node runtime. It compares direct JS reads and TypeScript diagnostics separately. Adding or removing a difference fails the check. Remove a fixed runtime entry from [the same list the checker uses](../../src/diag/builtin_gaps.txt) and update [the declaration list](../../tools/fv/builtin-api/declarations.txt) only for changes to type diagnostics. Inspect a new difference before editing a baseline. The inventory excludes accessors and symbol keys and is not a compatibility percentage.
 
 ## 3. Benchmarking rules
 
