@@ -1,0 +1,13 @@
+{
+  "name": "tsn-example-jsdom",
+  "private": true,
+  "description": "jsdom under tsn: see README.md",
+  "type": "module",
+  "dependencies": {
+    "jsdom": "31.0.1"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^21.1.7",
+    "@types/node": "^24"
+  }
+}
