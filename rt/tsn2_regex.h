@@ -138,6 +138,45 @@ TSN2_FN TsnStr2 *tsn2_re_flags_str(int fl) {
 }
 static inline bool tsn2_re_unicode(int fl) { return (fl & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0; }
 
+// RegExp.escape embeds *text* in a pattern. Escaping the source of an
+// already parsed pattern below has different rules (notably for backslashes).
+// https://tc39.es/ecma262/#sec-regexp.escape
+TSN2_NATIVE(tsn2_regexp_escape) {
+  TSN2_UNUSED;
+  TsnV input = TSN2_ARG(0);
+  if (!tsn2_isstr(input)) {
+    tsn2_throw_type_r("%s", "input argument must be a string");
+    return TSN2_UNDEF;
+  }
+  TsnStr2 *s = tsn2_flat(tsn2_s(input));
+  TsnSB2 b = {0};
+  for (uint32_t i = 0; i < s->len; i++) {
+    uint16_t c = tsn2_cu(s, i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s->len) {
+      uint16_t lo = tsn2_cu(s, i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        tsn2_sb_unit(&b, c); tsn2_sb_unit(&b, lo); i++;
+        continue;
+      }
+    }
+    // Guard NUL separately: strchr also matches a string's terminator.
+    if (c && c < 128 && strchr("^$\\.*+?()[]{}|/", c)) {
+      tsn2_sb_ch(&b, '\\'); tsn2_sb_ch(&b, (char)c);
+    } else if (c >= 9 && c <= 13) {
+      tsn2_sb_ch(&b, '\\'); tsn2_sb_ch(&b, "tnvfr"[c - 9]);
+    } else if ((!i && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) ||
+               (c && c < 128 && strchr(",-=<>#&!%:;@~'`\"", c)) || tsn2_is_jsws(c) || (c >= 0xd800 && c <= 0xdfff)) {
+      // The leading ASCII letter/digit cannot extend a preceding escape.
+      tsn2_sb_ch(&b, '\\'); tsn2_sb_ch(&b, c <= 0xff ? 'x' : 'u');
+      for (int shift = c <= 0xff ? 4 : 12; shift >= 0; shift -= 4)
+        tsn2_sb_ch(&b, "0123456789abcdef"[(c >> shift) & 15]);
+    } else {
+      tsn2_sb_unit(&b, c);
+    }
+  }
+  return tsn2_sv(tsn2_sb_done(&b));
+}
+
 // ---- source text (EscapeRegExpPattern, V8's EscapeRegExpSource) ----
 TSN2_FN bool tsn2_re_lineterm(uint16_t c) { return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029; }
 TSN2_FN TsnStr2 *tsn2_re_escape_source(TsnStr2 *p) {
@@ -1513,6 +1552,7 @@ TSN2_FNS void tsn2_regexp_init(void) {
   for (size_t i = 0; i < sizeof getters / sizeof getters[0]; i++) tsn2_def_getter(tsn2_ov(p), tsn2_cs(getters[i].n), tsn2_closure(getters[i].f, getters[i].n, 0, NULL));
   TsnV c = tsn2_native_ctor("RegExp", tsn2_regexp_call, tsn2_regexp_construct);
   tsn2_regexp_ctor_v = c;
+  (tsn2_defn)(tsn2_o(c), "escape", tsn2_regexp_escape);
   tsn2_defv(tsn2_o(c), "prototype", tsn2_ov(p), TSN2_A_NOENUM | TSN2_A_RO | TSN2_A_NOCONF);
   tsn2_defv(p, "constructor", c, TSN2_A_NOENUM);
   tsn2_defv(tsn2_global, "RegExp", c, TSN2_A_NOENUM);

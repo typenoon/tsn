@@ -83,7 +83,7 @@ static const char *const tsn2_fnlen_table[] = {
   "Reflect.getOwnPropertyDescriptor:2", "Reflect.getPrototypeOf:1", "Reflect.has:2", "Reflect.isExtensible:1",
   "Reflect.ownKeys:1", "Reflect.preventExtensions:1", "Reflect.set:3", "Reflect.setPrototypeOf:2",
   "Symbol.for:1", "Symbol.keyFor:1",
-  "RegExp.prototype.exec:1", "RegExp.prototype.test:1",
+  "RegExp.escape:1", "RegExp.prototype.exec:1", "RegExp.prototype.test:1",
   "Date.UTC:7", "Date.parse:1", "Date.prototype.setDate:1", "Date.prototype.setFullYear:3", "Date.prototype.setHours:4",
   "Date.prototype.setMilliseconds:1", "Date.prototype.setMinutes:3", "Date.prototype.setMonth:2",
   "Date.prototype.setSeconds:2", "Date.prototype.setTime:1", "Date.prototype.setUTCDate:1",
