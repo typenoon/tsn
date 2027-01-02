@@ -1,0 +1,7 @@
+Date.prototype.getYear TS2339
+Date.prototype.setYear TS2339
+Date.prototype.toGMTString TS2551
+Object.prototype.__defineGetter__ TS2339
+Object.prototype.__defineSetter__ TS2339
+Object.prototype.__lookupGetter__ TS2339
+Object.prototype.__lookupSetter__ TS2339

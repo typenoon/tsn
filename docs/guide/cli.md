@@ -181,6 +181,12 @@ When there is no matching runtime profile, the script runs `gcc -O2 -w -I rt -o 
 tsn check tsconfig.json
 tsn check --format json tsconfig.json
 ```
+Use `tsn check --strict-runtime --format json tsconfig.json` to fail a build on known missing direct calls in project TypeScript. The default severity for these calls is a warning. A warning includes a source span, a stable code and a link to the explanation. The existing `Worker` constructor error remains an error in both modes.
+
+- [TSN2040](../unsupported.md#tsn2040) covers direct calls and constructor calls to named, namespace and default imports from Node modules whose implementation immediately reports an unsupported operation.
+- [TSN2041](../unsupported.md#tsn2041) covers direct calls such as `Array.fromAsync(items)` and `new ArrayBuffer(16).transfer()` for entries in the [runtime inventory](../../src/diag/builtin_gaps.txt). The checker resolves the binding, so a local object called `Array` does not trigger a warning.
+
+Reading a property, using `typeof` or making an optional call such as `Array.fromAsync?.(items)` does not trigger these checks. A direct call inside a conditional, a `try` block or an unused function can still trigger one. This check does not follow arbitrary aliases, prove reachability, model polyfills, analyze every dependency or validate each overload. Keep a test that actually runs the intended path.
 
 ---
 

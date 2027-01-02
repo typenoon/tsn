@@ -189,9 +189,10 @@ fn main_inner() {
     let check = args.get(1).is_some_and(|a| a == "check");
     if args.len() >= 3 && matches!(args[1].as_str(), "build" | "check") && (args[2] == "--help" || args[2] == "-h") {
         if check {
-            println!("usage: tsn check [--format json|human] [--max-errors N] [--color auto|always|never] <entry.ts | tsconfig.json | dir>");
+            println!("usage: tsn check [--strict-runtime] [--format json|human] [--max-errors N] [--color auto|always|never] <entry.ts | tsconfig.json | dir>");
             println!("Type-check and verify ahead-of-time compilation without invoking the C compiler.");
-            println!("Exit codes: 0 = ok, 1 = diagnostics, 2 = CLI/config/internal error.");
+            println!("  --strict-runtime   treat known missing runtime calls as errors instead of warnings");
+            println!("Exit codes: 0 = ok, 1 = errors, 2 = CLI/config/internal error.");
         } else {
             println!("usage: tsn build [--no-cache] [--release] [--strip] [--cc-flag F]... [--backend c|forge] [-v] <entry.ts | tsconfig.json | dir> -o <executable>");
             println!("       tsn build --staticlib [--rust-bindings] <entry.ts> -o <library.a>   (also writes library.h and optionally library.rs)");
@@ -209,6 +210,10 @@ fn main_inner() {
             std::process::exit(2);
         }
         args[1] = "build".into();
+    }
+    let strict_runtime = check && args.iter().any(|a| a == "--strict-runtime");
+    if strict_runtime {
+        args.retain(|a| a != "--strict-runtime");
     }
     let dopts = if let Some(ref ao) = audit_opts {
         diag::Opts { format: ao.format, max: 200, color: ao.color, stdout: true, verb: "audit" }
@@ -368,6 +373,7 @@ fn main_inner() {
     let mut check_js = config.compiler_options().is_some_and(|o| o.check_js.is_true());
     let mut config0 = with_package_js(config.with_file_names(roots.clone()));
     let mut program = load_with(if check_js { config } else { config0.with_file_names(roots.clone()) }, &fs);
+    let mut before_decorators = None;
     let fs = if let Some(selected) = decorators::inputs(program, &roots) {
         if staticlib {
             eprintln!("tsn: --staticlib requires TypeScript signatures and cannot use the decorator transform");
@@ -385,7 +391,8 @@ fn main_inner() {
             original.parsed_config.compiler_options = Some(P::new(opts));
             program = load_with(original, &fs);
         }
-        let output = decorators::lower(program, &config0, host.fs.as_ref(), selected, &mut original_deps, check, |cfg| load_with(cfg, &fs)).unwrap_or_else(|mut report| {
+        before_decorators = Some(program);
+        let output = decorators::lower(program, &config0, host.fs.as_ref(), selected, &mut original_deps, |cfg| load_with(cfg, &fs)).unwrap_or_else(|mut report| {
             write_deps(&original_deps);
             telemetry::write_child_meta("type_err", &report.codes(), None);
             report.finish(&dopts);
@@ -554,13 +561,24 @@ fn main_inner() {
     // @types/node's global declaration lets them pass the checker. Report them here, where the checker tells a global from a
     // declaration of the file itself (TSN1010).
     let mut rep = diag::Report::new();
+    let runtime_checks = check.then(|| diag::check::RuntimeChecks::new(&project_files, strict_runtime));
+    // Decorator lowering replaces TS sources with JS. Diagnose their original
+    // locations using the original symbols and the final builtin implementations.
+    if let (Some(checks), Some(original)) = (&runtime_checks, before_decorators) {
+        let mut source_checker = original.get_type_checker(&Context::default());
+        for f in project_sources(original) {
+            if npm::is_ts_name(f.file_name()) && !f.file_name().contains("/node_modules/") {
+                checks.check(&mut source_checker, f, &mut rep);
+            }
+        }
+    }
     for &f in &project_files {
         // (a JavaScript file of a package is Node's: npm.rs decides its format, and hir_cjs.rs binds the CommonJS wrapper's names
         // in one Node runs as CommonJS)
         if !nodelib::is_lib_file(f) && !npm::is_js(f) {
             cjs_wrapper_globals(&mut handle, f, &mut rep);
-            if check {
-                diag::check::unsupported_syntax(&mut handle, f, &mut rep);
+            if let Some(checks) = &runtime_checks && before_decorators.is_none() {
+                checks.check(&mut handle, f, &mut rep);
             }
         }
     }
@@ -650,8 +668,7 @@ fn main_inner() {
             if !check {
                 let out = std::env::var("TSN_OUT").unwrap_or_else(|_| "out.c".into());
                 std::fs::write(&out, c).unwrap_or_else(|e| panic!("cannot write {out}: {e}"));
-            } else if dopts.format == diag::Format::Json {
-                let mut rep = diag::Report::new();
+            } else if dopts.format == diag::Format::Json || !rep.diags.is_empty() {
                 rep.finish(&dopts);
             }
             telemetry::send(&telemetry::Event {

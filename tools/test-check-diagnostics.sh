@@ -129,3 +129,57 @@ for name in ("controls", "local", "parameter", "decorators"):
     assert report == {"version": 1, "diagnostics": [], "errors": 0, "warnings": 0, "omitted": 0}, report
     print(f"PASS {name}.ts: clean check in human and JSON")
 PY
+
+# Direct calls are actionable even in an unused function. Merely loading or
+# probing an optional feature and calling a shadowing binding must stay clean.
+cat > runtime.ts <<'TS'
+import vm, {runInThisContext as run} from "node:vm";
+import * as vm2 from "vm";
+run("1");
+vm["runInNewContext"]("2");
+new vm2.Script("3");
+Array.fromAsync([1]);
+Promise.try(() => 123);
+new ArrayBuffer(16).transfer();
+new DisposableStack();
+void Array.fromAsync;
+Array.fromAsync?.([1]);
+vm2.runInNewContext?.("4");
+{
+  const Array = { fromAsync() {} };
+  const vm = { runInThisContext() {} };
+  Array.fromAsync();
+  vm.runInThisContext();
+}
+Array?.fromAsync([1]);
+TS
+cat > decorated-runtime.ts <<'TS'
+import { runInThisContext } from "node:vm";
+function dec(...args: unknown[]): void {}
+@dec
+class Service {
+    call() { return runInThisContext("1"); }
+}
+TS
+for target in runtime decorated-runtime; do
+    "$tsn" check --format json "$target.ts" > "$target.warn"
+    status=0
+    "$tsn" check --strict-runtime --format json "$target.ts" > "$target.strict" || status=$?
+    [[ $status == 1 ]]
+done
+python3 - <<'PY'
+import json
+from pathlib import Path
+for name, expected in [
+    ('runtime', [(i, 'TSN2040') for i in [3, 4, 5]] +
+                [(i, 'TSN2041') for i in [6, 7, 8, 9, 19]]),
+    ('decorated-runtime', [(5, 'TSN2040')])
+]:
+    for mode, severity in [('warn', 'warning'), ('strict', 'error')]:
+        report = json.loads(Path(f'{name}.{mode}').read_text())
+        ds = report["diagnostics"]
+        assert not report['omitted'] and report[severity+'s'] == len(expected), report
+        assert [(d['line'], d['code']) for d in ds] == expected, ds
+        assert all(d['severity'] == severity and d['file'] == name+'.ts' for d in ds), ds
+    print(f'PASS {name}.ts direct runtime diagnostics, default and strict')
+PY

@@ -293,6 +293,7 @@ After:  `throw Object.assign(new Error("failed"), { code: 1 });`
 
 ## TSN2040 — Node built-in module API
 **What:** a function, overload or option of a Node built-in module (`fs`, `path`, `process`, `child_process`, `net`, `http`, `events`, streams, …) tsn does not implement yet.
+On project TypeScript sources, `tsn check` warns about direct calls to imported functions and constructors whose implementation immediately reports an unsupported operation. `--strict-runtime` makes these warnings errors. A conditional refusal for a particular option is outside this check.
 **Why:** Node's built-in modules are reimplemented natively (lib/node), one API at a time.
 **Rewrite:** use a supported overload (often the synchronous or promise form), or check lib/node for what exists.
 Before: `fs.watch(dir, { recursive: true }, cb)`
@@ -300,8 +301,9 @@ After:  `// poll: setInterval(() => fs.statSync(file), 500)`
 
 ## TSN2041 — Web / global API
 **What:** `fetch`, `URL`, `AbortController`, timers, `structuredClone`, `console` or another global in a form tsn does not implement yet.
+This includes direct calls to known missing ECMAScript built-ins. A declaration describes the TypeScript API, even when the native runtime has no such method. `tsn check` warns about these calls and `tsn check --strict-runtime` rejects them.
 **Why:** globals are reimplemented natively, one API and option at a time.
-**Rewrite:** use the basic form of the API.
+**Rewrite:** use a supported form or provide a fallback for missing methods.
 Before: `console.table(rows)`
 After:  `for (const r of rows) console.log(r)`
 

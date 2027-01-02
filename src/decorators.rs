@@ -134,7 +134,7 @@ pub struct Output {
 
 pub fn lower(
     program: &'static Program, config: &ParsedCommandLine, base: &'static dyn FS,
-    mut selected: Inputs, deps: &mut Vec<String>, check: bool, load: impl FnOnce(ParsedCommandLine) -> &'static Program,
+    mut selected: Inputs, deps: &mut Vec<String>, load: impl FnOnce(ParsedCommandLine) -> &'static Program,
 ) -> Result<Output, diag::Report> {
     let files: Vec<_> = crate::project_sources(program).into_iter().filter(|f| !f.file_name().contains("/node_modules/")).collect();
     let mut report = diag::Report::new();
@@ -155,10 +155,6 @@ pub fn lower(
     if report.errors() > 0 { return Err(report); }
     let standard = !program.options().experimental_decorators.is_true();
     let mut inputs: Vec<_> = files.into_iter().filter(|f| npm::is_ts_name(f.file_name())).collect();
-    if check {
-        let mut handle = program.get_type_checker(&ctx);
-        for &f in &inputs { diag::check::unsupported_syntax(&mut handle, f, &mut report); }
-    }
     inputs.retain(|f| selected.sources.contains_key(f.file_name()));
     if standard {
         for &f in &inputs {
