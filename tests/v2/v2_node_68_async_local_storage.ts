@@ -15,17 +15,30 @@ console.log((als as any).name === "", other.name);
 console.log(als.run("a", (x: number, y: number) => { log("in a"); return x + y; }, 1, 2));
 try { als.run("t", () => { throw new Error("out"); }); } catch (e) { log("caught " + (e as Error).message); }
 
+// A top-level immediate can run before or after a short timer. Require
+// context propagation across every boundary in a causal order. Start main
+// from its original context only once the chain has actually completed.
+let timersDone!: () => void;
+const timers = new Promise<void>((resolve) => { timersDone = resolve; });
 als.run("b", () => {
   other.run(1, () => {
     als.run("c", () => log("nested"));
     log("after nested");
     als.exit(() => log("exit"));
-    setTimeout(() => log("timeout"), 5);
-    setImmediate(() => log("immediate"));
+    setImmediate(() => {
+      log("immediate");
+      setTimeout(() => {
+        log("timeout");
+        const iv = setInterval(() => {
+          log("interval");
+          clearInterval(iv);
+          timersDone();
+        }, 1);
+      }, 1);
+    });
     process.nextTick(() => log("tick"));
     queueMicrotask(() => log("microtask"));
     Promise.resolve().then(() => log("then"));
-    const iv = setInterval(() => { log("interval"); clearInterval(iv); }, 15);
   });
 });
 
@@ -98,7 +111,7 @@ const main = async (): Promise<void> => {
   log("end");
   for (const bad of [null, 5, []]) try { new (AsyncLocalStorage as any)(bad); console.log("ok"); } catch (e) { console.log((e as any).code); }
 };
-setTimeout(main, 30);
+timers.then(() => { setTimeout(main, 1); });
 for (const f of [undefined, null, true, "s", 5, {}]) try { Reflect.apply(f as any, null, []); } catch (e) { console.log(String(e)); }
 console.log(Reflect.apply(Math.max, null, { length: 2, 0: 3, 1: 9 } as any));
 try { Reflect.apply(Math.max, null, 5 as any); } catch (e) { console.log(String(e)); }
