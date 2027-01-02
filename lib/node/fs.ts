@@ -1,7 +1,7 @@
 // Node's fs module for v2: the synchronous API (the promise API is fs/promises.ts). Real Node signatures: one function per
 // API, options and overloads decided from the values. Logic ported from v1's lib/node/fs.ts (checked against Node 24);
 // system calls are rt/tsn2_node.h natives that throw Node's errors themselves (code / errno / syscall / path / dest).
-import { validateAbortSignal, invalidArgType, invalidArgValue, codedError, codedTypeError, describeReceived, outOfRange } from "./internal/errors.ts";
+import { AbortError, validateAbortSignal, invalidArgType, invalidArgValue, codedError, codedTypeError, describeReceived, outOfRange } from "./internal/errors.ts";
 import { validateString, validateObject } from "./internal/validators.ts";
 import { pathFromFileURL } from "./internal/file_url.ts";
 import { Buffer, normalizeEncoding } from "./buffer.ts";
@@ -10,6 +10,8 @@ import { resolve as pathResolve, dirname as pathDirname, join as pathJoin, basen
 import { Minimatch, GLOBSTAR } from "./internal/glob.ts";
 
 declare function __tsn2_fs_read_all(fd: number): ArrayBuffer;
+declare function __tsn2_fs_async(file: string | number, flags: number, mode: number, bytes: Uint8Array | null | undefined, flush: boolean, callback: (err: unknown, result: any) => void): number;
+declare function __tsn2_fs_cancel(token: number): void;
 declare function __tsn2_fs_read_into(fd: number, view: unknown, offset: number, length: number, position: number): number;
 declare function __tsn2_fs_write_from(fd: number, view: unknown, offset: number, length: number, position: number): number;
 import promisesApi from "./fs/promises.ts";
@@ -131,21 +133,24 @@ function writeAllBytes(fd: number, b: Uint8Array, position: number): void {
 function stringToFlags(flags: unknown, name: string): number {
   if (typeof flags === "number") return flags;
   if (flags === undefined || flags === null) return 0;
+  // The host open(2) flags differ on Darwin and Linux.
+  const create = constants.O_CREAT, excl = constants.O_EXCL, sync = constants.O_SYNC;
+  const write = constants.O_TRUNC | create, append = constants.O_APPEND | create;
   switch (flags) {
     case "r": return 0;
-    case "rs": case "sr": return 0 | 1052672;
+    case "rs": case "sr": return sync;
     case "r+": return 2;
-    case "rs+": case "sr+": return 2 | 1052672;
-    case "w": return 512 | 64 | 1;
-    case "wx": case "xw": return 512 | 64 | 1 | 128;
-    case "w+": return 512 | 64 | 2;
-    case "wx+": case "xw+": return 512 | 64 | 2 | 128;
-    case "a": return 1024 | 64 | 1;
-    case "ax": case "xa": return 1024 | 64 | 1 | 128;
-    case "as": case "sa": return 1024 | 64 | 1 | 1052672;
-    case "a+": return 1024 | 64 | 2;
-    case "ax+": case "xa+": return 1024 | 64 | 2 | 128;
-    case "as+": case "sa+": return 1024 | 64 | 2 | 1052672;
+    case "rs+": case "sr+": return 2 | sync;
+    case "w": return write | 1;
+    case "wx": case "xw": return write | 1 | excl;
+    case "w+": return write | 2;
+    case "wx+": case "xw+": return write | 2 | excl;
+    case "a": return append | 1;
+    case "ax": case "xa": return append | 1 | excl;
+    case "as": case "sa": return append | 1 | sync;
+    case "a+": return append | 2;
+    case "ax+": case "xa+": return append | 2 | excl;
+    case "as+": case "sa+": return append | 2 | sync;
   }
   throw invalidArgValue(name, flags, "is invalid");
 }
@@ -156,11 +161,12 @@ function modeOf(mode: unknown, def: number): number {
   throw invalidArgType("mode", "number", mode);
 }
 function pathOf(p: unknown, name: string): string {
-  if (typeof p === "string") return p;
   if (p !== null && typeof p === "object" && typeof (p as { href?: unknown }).href === "string" && (p as { protocol?: string }).protocol === "file:") {
-    return pathFromFileURL(p as { protocol: string; hostname: string; pathname: string });
+    p = pathFromFileURL(p as { protocol: string; hostname: string; pathname: string });
   }
-  throw invalidArgType(name, "string or an instance of Buffer or URL", p);
+  if (typeof p !== "string") throw invalidArgType(name, "string or an instance of Buffer or URL", p);
+  if (p.includes("\0")) throw invalidArgValue(name, p, "must be a string, Uint8Array, or URL without null bytes");
+  return p;
 }
 
 // ---- fs streams: internal/fs_streams.ts (loaded when a source file mentions createReadStream / createWriteStream:
@@ -2036,8 +2042,8 @@ export function glob(pattern: unknown, options: unknown, callback: unknown): voi
   });
 }
 
-// ---- the callback forms (lib/fs.js): each runs its synchronous twin above, then calls back on a later turn of the loop
-// (Node: from the thread pool, in the poll phase; here from an immediate) with (err) / (null, result). Argument errors
+// ---- the callback forms (lib/fs.js): whole-file reads and writes complete in the poll phase.
+// Calls using later() still run their synchronous twin and deliver via setImmediate. Argument errors
 // (ERR_* codes, thrown before Node dispatches the request) are thrown synchronously; system errors (uvException, which
 // has a syscall) go to the callback. The callback is Node's `cb` argument (maybeCallback). ----
 type FsCb = (...args: any[]) => void;
@@ -2079,23 +2085,86 @@ export function exists(path: unknown, callback: unknown): void {
   const r = existsSync(path);
   setImmediate(() => cb(r));
 }
+// Keep option parsing and encoding on the JS thread. A successful submission
+// owns its input bytes and calls finish exactly once, including on abort.
+function fileRequest(file: PathLike | number, options: unknown, flag: string, data: unknown, cb: FsCb): void {
+  const reading = flag === "r";
+  const enc = encodingOf(options, reading ? null : "utf8");
+  if (enc !== null && !(reading && enc === "buffer")) checkTextEncoding(enc);
+  const text = reading && enc !== null && enc !== "buffer" && isUtf8(enc);
+  const bytes = reading ? (text ? null : undefined) : dataBytes(data, enc);
+  // Node only dispatches int32 arguments as descriptors. A fractional or
+  // wrapping number must never reach the native ToInt32 conversion.
+  const fd = typeof file === "number" && Number.isInteger(file) && file >= -2147483648 && file <= 2147483647;
+  const flags = fd ? 0 : stringToFlags(optionOf(options, "flag", flag), "flags");
+  const mode = fd || reading ? 0o666 : modeOf(optionOf(options, "mode", undefined), 0o666);
+  const path = fd ? checkInt(file, "fd", 0, 2147483647) : pathOf(file, "path");
+  const flush = reading ? false : optionOf<unknown>(options, "flush", false);
+  if (typeof flush !== "boolean") throw invalidArgType("options.flush", "boolean", flush);
+  const signal = optionOf<AbortSignal | undefined>(options, "signal", undefined);
+  validateAbortSignal(signal, "options.signal");
+  if (signal?.aborted) {
+    cb(new AbortError(undefined, signal.reason));
+    return;
+  }
+  let token = 0;
+  let listener: Disposable | undefined;
+  const finish = (err: unknown, result: any): void => {
+    if (listener !== undefined) listener[Symbol.dispose]();
+    if (signal?.aborted) {
+      cb(new AbortError(undefined, signal.reason));
+    } else if (err) {
+      cb(err);
+    } else if (!reading) {
+      cb(null);
+    } else if (typeof result === "number") {
+      cb(codedError("ERR_FS_FILE_TOO_LARGE", `File size (${result}) is greater than 2 GiB`));
+    } else {
+      let value: any;
+      try {
+        if (text) value = result;
+        else {
+          const b = Buffer.from(result);
+          value = enc === null || enc === "buffer" ? b : b.toString(enc);
+        }
+      } catch (e) {
+        cb(e);
+        return;
+      }
+      cb(null, value);
+    }
+  };
+  if (signal !== undefined) listener = addAbortListener(signal, () => __tsn2_fs_cancel(token));
+  try {
+    token = __tsn2_fs_async(path, flags, mode, bytes, flush, finish);
+  } catch (e) {
+    if (listener !== undefined) listener[Symbol.dispose]();
+    if (!isSystemError(e)) throw e;
+    setImmediate(() => cb(e));
+    return;
+  }
+  if (token === 0) {
+    // Embedded libraries have no descriptor poll phase. Preserve their
+    // synchronous I/O with deferred notification on the host's next step.
+    if (listener !== undefined) listener[Symbol.dispose]();
+    later(cb, () => {
+      if (reading) return [readFileSync(file, options)];
+      writeAll(file, data, options, flag, "fs.writeFile");
+      return undefined;
+    });
+  }
+}
 export function readFile(path: PathLike | number, ...rest: unknown[]): void {
   const [cb, a] = splitCb(rest);
-  later(cb, () => [readFileSync(path, a[0])]);
+  fileRequest(path, a[0], "r", undefined, cb);
 }
 export function writeFile(file: PathLike | number, data: unknown, ...rest: unknown[]): void {
   const [cb, a] = splitCb(rest);
-  later(cb, () => {
-    writeFileSync(file, data, a[0]);
-    return undefined;
-  });
+  fileRequest(file, a[0], "w", data, cb);
 }
 export function appendFile(file: PathLike | number, data: unknown, ...rest: unknown[]): void {
   const [cb, a] = splitCb(rest);
-  later(cb, () => {
-    appendFileSync(file, data, a[0]);
-    return undefined;
-  });
+  fileRequest(file, a[0], "a", data, cb);
 }
 export function open(path: PathLike, ...rest: unknown[]): void {
   const [cb, a] = splitCb(rest);

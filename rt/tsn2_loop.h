@@ -32,7 +32,7 @@
 //   Callbacks are plain C: one that calls JS (tsn2_call ...) just returns; after EVERY io / child / close callback the loop
 //   reports a pending exception as uncaught (tsn2_job_done) and runs process.nextTick callbacks and microtasks
 //   (tsn2_ticks_and_rejections), as Node's MakeCallback does. Callbacks may add and remove watchers, timers, immediates.
-//   Single-threaded: no thread pool, no wake-up fd (fs/promises runs the synchronous call inside the async function).
+//   JS callbacks run on one thread. File workers notify this loop via a watched pipe (tsn2_fsasync.h).
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>

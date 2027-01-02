@@ -60,6 +60,8 @@ fi
 #   Error.stack (rt/tsn2_stack.h): every program gets gcc's line tables (-g1: no type or variable information; the
 #   runtime maps return addresses to source positions through them). TSN_V2_STACKS=full at build time
 #   (`// tsn2-link: stacks-full`): no inlining of functions not declared inline and no sibling calls, so frames stay.
+# Whole-file I/O can use pthreads without linking the networking library.
+[[ $OS == Linux ]] && A+=(-pthread)
 A+=(-g1)
 grep -qE '^// tsn2-link: stacks-full$' "$1" && A+=(-fno-inline-functions -fno-optimize-sibling-calls)
 if [ "$OS" = Darwin ]; then

@@ -515,7 +515,10 @@ TSN2_FN TsnV __tsn2_fs_fdatasync(TsnV fd) {
 TSN2_FN TsnV __tsn2_fs_ftruncate(TsnV fd, TsnV len) { TSN2_NUM_OR_THROW(ftruncate(tsn2_node_int(fd), (off_t)tsn2_tonum(len)), "ftruncate", TSN2_UNDEF, TSN2_UNDEF); return TSN2_UNDEF; }
 TSN2_FN TsnV __tsn2_fs_fchmod(TsnV fd, TsnV mode) { TSN2_NUM_OR_THROW(fchmod(tsn2_node_int(fd), (mode_t)tsn2_node_int(mode)), "fchmod", TSN2_UNDEF, TSN2_UNDEF); return TSN2_UNDEF; }
 TSN2_FN TsnV __tsn2_fs_fchown(TsnV fd, TsnV uid, TsnV gid) { TSN2_NUM_OR_THROW(fchown(tsn2_node_int(fd), (uid_t)tsn2_node_int(uid), (gid_t)tsn2_node_int(gid)), "fchown", TSN2_UNDEF, TSN2_UNDEF); return TSN2_UNDEF; }
-// the rest of the file from the current position, as a string (UTF-8)
+// Read text with the same replacement behavior as Buffer.toString("utf8").
+#ifdef TSN2_STR_H
+TSN2_FN TsnStr2 *tsn2_utf8_decode(const uint8_t *, size_t, bool);  // tsn2_bytes.h
+#endif
 TSN2_FN TsnV __tsn2_fs_read_text(TsnV fd) {
   int f = tsn2_node_int(fd); size_t cap = 65536, len = 0; char *buf = (char *)malloc(cap);
   for (;;) {
@@ -525,7 +528,12 @@ TSN2_FN TsnV __tsn2_fs_read_text(TsnV fd) {
     if (n == 0) break;
     len += (size_t)n;
   }
-  TsnV s = tsn2_node_from_utf8(buf, len); free(buf);
+#ifdef TSN2_STR_H
+  TsnV s = tsn2_sv(tsn2_utf8_decode((const uint8_t *)buf, len, false));
+#else
+  TsnV s = tsn2_node_from_utf8(buf, len);
+#endif
+  free(buf);
   return s;
 }
 // write a whole string (UTF-8) at the current position, or at `pos` when it is a number; returns the bytes written
@@ -816,6 +824,7 @@ TSN2_FN TsnV __tsn2_format(TsnV arr) {
 #include "tsn2_proc.h"
 #ifdef TSN2_BYTES_H
 #include "tsn2_fdio.h"
+#include "tsn2_fsasync.h"
 #include "tsn2_tty.h"
 #include "tsn2_fswatch.h"
 #include "tsn2_net.h"

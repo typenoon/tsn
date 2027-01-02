@@ -1,8 +1,8 @@
-// Node's fs/promises for v2 (first cut): each function runs the synchronous implementation and settles a promise with
-// its result or error, like v1's lib/node/fs/promises.ts. Real asynchronous I/O comes with the event loop's fd hooks.
+// Whole-file reads and writes share the asynchronous node:fs path. Functions
+// using settle() still run the synchronous operation before returning.
 // The module object (default export, and `fs.promises`) is `api`.
 import {
-  readFileSync, writeFileSync, appendFileSync, statSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmdirSync, rmSync,
+  readFile as readCallback, writeFile as writeCallback, appendFile as appendCallback, statSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmdirSync, rmSync,
   unlinkSync, __rmImpl, renameSync, copyFileSync, cpSync, accessSync, chmodSync, chownSync, lchownSync, symlinkSync, linkSync,
   readlinkSync, __realpathNative, utimesSync, lutimesSync, truncateSync, __setPromises, constants, openSync, closeSync, readSync,
   readvSync, writevSync, writeSync, fstatSync, ftruncateSync, fsyncSync, fdatasyncSync, fchmodSync, fchownSync, futimesSync, statfsSync, opendirSync,
@@ -28,20 +28,31 @@ function settle<T>(fn: () => T): Promise<T> {
   });
 }
 
-export function readFile(path: string, options?: unknown): Promise<any> {
-  return settle(() => {
-    return readFileSync(path, options);
+function filePromise(file: string | FileHandle, flag: string, data: unknown, options: unknown): Promise<any> {
+  return new Promise<any>((resolve, reject) => {
+    // Unlike node:fs, the Promise API accepts FileHandle but never a raw fd.
+    if (typeof file === "number") throw invalidArgType("path", "string or an instance of Buffer or URL", file);
+    const path = file instanceof FileHandle ? file.__fd : file;
+    const done = (err: unknown, result?: any): void => {
+      if (err) reject(err);
+      else resolve(result);
+    };
+    if (flag === "r") readCallback(path, options, done);
+    else if (flag === "a") appendCallback(path, data, options, done);
+    else writeCallback(path, data, options, done);
   });
 }
-export function writeFile(path: string, data: unknown, options?: unknown): Promise<void> {
-  return settle(() => {
-    writeFileSync(path, data, options);
-  });
+export function readFile(path: string | FileHandle, options?: unknown): Promise<any> {
+  if (path instanceof FileHandle) return path.readFile(options);
+  return filePromise(path, "r", undefined, options);
 }
-export function appendFile(path: string, data: unknown, options?: unknown): Promise<void> {
-  return settle(() => {
-    appendFileSync(path, data, options);
-  });
+export function writeFile(path: string | FileHandle, data: unknown, options?: unknown): Promise<void> {
+  if (path instanceof FileHandle) return path.writeFile(data, options);
+  return filePromise(path, "w", data, options);
+}
+export function appendFile(path: string | FileHandle, data: unknown, options?: unknown): Promise<void> {
+  if (path instanceof FileHandle) return path.appendFile(data, options);
+  return filePromise(path, "a", data, options);
 }
 export function stat(path: string, options?: unknown): Promise<any> {
   return settle(() => {
@@ -196,10 +207,25 @@ export class FileHandle extends EventEmitter {
   getAsyncId(): number {
     __tsn2_unsupported("FileHandle.getAsyncId");
   }
-  appendFile(data: unknown, options?: unknown): Promise<void> {
-    return this.call("appendFile", (fd: number) => {
-      appendFileSync(fd, data, options);
+  // close() waits for outstanding whole-file operations. The native layer
+  // duplicates fd on submission, so descriptor reuse cannot redirect them.
+  private activeFiles = 0;
+  private closing: Promise<void> | undefined;
+  private finishClose: (() => void) | undefined;
+  private wholeFile(name: string, flag: string, data: unknown, options: unknown): Promise<any> {
+    if (this.__fd === -1) return Promise.reject(closedError(name));
+    this.activeFiles++;
+    return filePromise(this, flag, data, options).finally(() => {
+      this.activeFiles--;
+      if (this.activeFiles === 0 && this.finishClose !== undefined) {
+        const finish = this.finishClose;
+        this.finishClose = undefined;
+        finish();
+      }
     });
+  }
+  appendFile(data: unknown, options?: unknown): Promise<void> {
+    return this.wholeFile("appendFile", "a", data, options);
   }
   chmod(mode: string | number): Promise<void> {
     return this.call("chmod", (fd: number) => {
@@ -259,7 +285,7 @@ export class FileHandle extends EventEmitter {
     });
   }
   readFile(options?: unknown): Promise<any> {
-    return this.call("readFile", (fd: number) => readFileSync(fd, options));
+    return this.wholeFile("readFile", "r", undefined, options);
   }
   stat(options?: unknown): Promise<any> {
     return this.call("stat", (fd: number) => fstatSync(fd, options));
@@ -305,9 +331,7 @@ export class FileHandle extends EventEmitter {
     });
   }
   writeFile(data: unknown, options?: unknown): Promise<void> {
-    return this.call("writeFile", (fd: number) => {
-      writeFileSync(fd, data, options);
-    });
+    return this.wholeFile("writeFile", "w", data, options);
   }
   // Node v24.22.2 lib/internal/fs/promises.js: return the original views,
   // including for an empty vector, in a null-prototype result.
@@ -351,14 +375,31 @@ export class FileHandle extends EventEmitter {
     __tsn2_unsupported("FileHandle.createWriteStream");
   }
   close(): Promise<void> {
+    if (this.closing !== undefined) return this.closing;
     if (this.__fd === -1) return Promise.resolve();
     const fd = this.__fd;
-    this.__fd = -1;
-    const p = settle(() => {
-      closeSync(fd);
-    });
+    if (this.activeFiles === 0) {
+      this.__fd = -1;
+      this.closing = settle(() => closeSync(fd));
+    } else {
+      this.closing = new Promise<void>((resolve, reject) => {
+        // Like Node, emit close now, but keep the descriptor until the last
+        // request releases it. Settle that request before the close promise.
+        this.finishClose = () => {
+          this.__fd = -1;
+          setImmediate(() => {
+            try {
+              closeSync(fd);
+              resolve();
+            } catch (e) {
+              reject(e);
+            }
+          });
+        };
+      });
+    }
     this.emit("close");
-    return p;
+    return this.closing;
   }
 }
 
